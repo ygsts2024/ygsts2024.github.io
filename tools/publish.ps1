@@ -1,0 +1,154 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  生成 daily-log.json 并推送到 GitHub Pages 仓库。
+
+.DESCRIPTION
+  流程：解析日志 → 有变化才提交 → 拉取远端 → 推送。
+  任何一步失败都只记录日志、返回 0，不阻断后续流程（和参考站的做法一致）。
+
+  身份验证：优先读环境变量 GITHUB_TOKEN，其次读仓库根目录的 .token 文件。
+  .token 只放本机，已在 .gitignore 里，不会被提交。
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File tools\publish.ps1
+  powershell -ExecutionPolicy Bypass -File tools\publish.ps1 -NoPush
+#>
+param(
+  [string]$RepoRoot = '',
+  [switch]$NoPush,
+  [switch]$Quiet
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+$LocalDir = Join-Path $RepoRoot '.local'
+if (-not (Test-Path -LiteralPath $LocalDir)) { New-Item -ItemType Directory -Force -Path $LocalDir | Out-Null }
+$LogFile = Join-Path $LocalDir 'publish.log'
+$TokenFile = Join-Path $RepoRoot '.token'
+$DataFiles = @('daily-log.json', 'daily-log.js')
+
+function Write-Log([string]$msg, [string]$level = 'INFO') {
+  $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [' + $level + '] ' + $msg
+  if (-not $Quiet) { Write-Host $line }
+  try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 } catch { }
+}
+
+function Resolve-Git {
+  $bundled = Join-Path $RepoRoot '.tools\mingit\cmd\git.exe'
+  if (Test-Path -LiteralPath $bundled) { return $bundled }
+  $cmd = Get-Command git -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  return $null
+}
+
+$git = Resolve-Git
+if (-not $git) {
+  Write-Log '找不到 git：请把便携版放在 .tools\mingit，或把 git 加入 PATH' 'ERROR'
+  exit 0
+}
+
+# ---------- 1. 生成数据 ----------
+try {
+  & (Join-Path $PSScriptRoot 'build-daily.ps1') -RepoRoot $RepoRoot -Quiet:$Quiet
+} catch {
+  Write-Log ('生成 daily-log.json 失败：' + $_.Exception.Message) 'ERROR'
+}
+
+Push-Location $RepoRoot
+try {
+  $env:GIT_TERMINAL_PROMPT = '0'
+  $env:GIT_ASKPASS = ''
+
+  function Invoke-Git([string[]]$gitArgs) {
+    $output = & $git @gitArgs 2>&1
+    $code = $LASTEXITCODE
+    return [pscustomobject]@{ Code = $code; Output = (($output | Out-String).Trim()) }
+  }
+
+  # 仓库还没初始化时直接退出，避免产生奇怪的状态
+  $check = Invoke-Git @('rev-parse', '--is-inside-work-tree')
+  if ($check.Code -ne 0) {
+    Write-Log '当前目录不是 git 仓库，先初始化再用本脚本' 'ERROR'
+    exit 0
+  }
+
+  # ---------- 2. 有变化才提交 ----------
+  [void](Invoke-Git (@('add', '--') + $DataFiles))
+  $staged = Invoke-Git (@('diff', '--cached', '--quiet', '--') + $DataFiles)
+  $hasChanges = ($staged.Code -ne 0)
+
+  $today = (Get-Date).ToString('yyyy-MM-dd')
+  if ($hasChanges) {
+    $msg = 'chore(daily): ' + $today + ' 日常结果'
+    $commit = Invoke-Git @('commit', '-m', $msg)
+    if ($commit.Code -ne 0) {
+      Write-Log ('提交失败：' + $commit.Output) 'ERROR'
+    } else {
+      Write-Log ('已提交：' + $msg)
+    }
+  } else {
+    Write-Log '数据没有变化，不提交'
+  }
+
+  if ($NoPush) { exit 0 }
+
+  # ---------- 3. 读取 token ----------
+  $token = $env:GITHUB_TOKEN
+  if (-not $token -and (Test-Path -LiteralPath $TokenFile)) {
+    $token = (Get-Content -LiteralPath $TokenFile -Raw -Encoding UTF8).Trim()
+  }
+  if (-not $token) {
+    Write-Log '没有 GITHUB_TOKEN 也没有 .token，跳过推送' 'WARN'
+    exit 0
+  }
+
+  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('x-access-token:' + $token))
+  $auth = 'http.https://github.com/.extraheader=AUTHORIZATION: basic ' + $b64
+
+  # ---------- 4. 拉取远端 ----------
+  $pull = Invoke-Git @('-c', $auth, 'pull', '--rebase', '--autostash', 'origin', 'main')
+  if ($pull.Code -ne 0) {
+    Write-Log ('拉取失败（继续尝试推送）：' + $pull.Output) 'WARN'
+    [void](Invoke-Git @('rebase', '--abort'))
+  }
+
+  # ---------- 5. 推送（重试 3 次） ----------
+  $proxy = 'http://127.0.0.1:7897'
+  $proxyReady = $false
+  try {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $proxyReady = $client.ConnectAsync('127.0.0.1', 7897).Wait(800)
+    $client.Dispose()
+  } catch { $proxyReady = $false }
+
+  $pushed = $false
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $pushArgs = @('-c', $auth)
+    if ($attempt -eq 3 -and $proxyReady) { $pushArgs += @('-c', ('http.proxy=' + $proxy), '-c', ('https.proxy=' + $proxy)) }
+    $pushArgs += @('push', 'origin', 'main')
+
+    $push = Invoke-Git $pushArgs
+    if ($push.Code -eq 0) {
+      Write-Log 'push 成功'
+      $pushed = $true
+      break
+    }
+    Write-Log ("push 第 $attempt 次失败：" + $push.Output) 'WARN'
+    if ($attempt -lt 3) { Start-Sleep -Seconds 15 }
+  }
+
+  if (-not $pushed) {
+    Write-Log 'push 仍失败，保留本地提交，稍后重试' 'ERROR'
+  }
+
+  $status = Invoke-Git @('status', '--porcelain')
+  if ($status.Output) { Write-Log ('工作区还有未提交文件：' + $status.Output) 'WARN' }
+} catch {
+  Write-Log ('发布流程异常：' + $_.Exception.Message) 'ERROR'
+} finally {
+  Pop-Location
+}
+
+exit 0
