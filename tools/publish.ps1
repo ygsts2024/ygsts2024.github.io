@@ -62,9 +62,22 @@ try {
   $env:GIT_ASKPASS = ''
 
   function Invoke-Git([string[]]$gitArgs) {
-    $output = & $git @gitArgs 2>&1
-    $code = $LASTEXITCODE
-    return [pscustomobject]@{ Code = $code; Output = (($output | Out-String).Trim()) }
+    # git 的正常信息也走 stderr，这里重定向到临时文件，避免被当成 PowerShell 异常
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $errFile = Join-Path $LocalDir 'git-stderr.tmp'
+    try {
+      $output = & $git @gitArgs 2>$errFile
+      $code = $LASTEXITCODE
+      $errText = ''
+      if (Test-Path -LiteralPath $errFile) { $errText = [System.IO.File]::ReadAllText($errFile, [System.Text.Encoding]::UTF8).Trim() }
+    } finally {
+      $ErrorActionPreference = $prevEap
+      Remove-Item -LiteralPath $errFile -ErrorAction SilentlyContinue
+    }
+    $all = (@($output) | ForEach-Object { [string]$_ }) -join "`n"
+    if ($errText) { $all = ($all + "`n" + $errText).Trim() }
+    return [pscustomobject]@{ Code = $code; Output = $all.Trim() }
   }
 
   # 仓库还没初始化时直接退出，避免产生奇怪的状态
