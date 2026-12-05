@@ -78,6 +78,7 @@ function New-Segment([int]$instance, [datetime]$start) {
     End      = $null
     Ok       = $false
     HasApps  = $false
+    Open     = $false
   }
 }
 
@@ -188,6 +189,7 @@ function Get-DaySegments([string]$filePath, [string]$dateStr) {
     }
     foreach ($seg in $session.Segments) {
       $seg.Ok = $false
+      $seg.Open = $true
       if ($null -eq $seg.End) { $seg.End = $endTs }
     }
     & $addSegments $session
@@ -204,8 +206,8 @@ function Get-DayEntries([string]$dateStr, [string]$filePath, [int]$instanceCount
 
   $today = (Get-Date).ToString('yyyy-MM-dd', $Invariant)
   if ($parsed.OpenSession -and $dateStr -eq $today) {
-    # 当天还在跑：先不记录，等跑完再发
-    return $null
+    # 当天最后一段还没跑完：忽略它，只发布已经跑完的记录；一段都没有就等跑完再说
+    $segments = @($segments | Where-Object { -not $_.Open })
   }
 
   if ($segments.Count -eq 0) { return $null }
