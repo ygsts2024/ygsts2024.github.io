@@ -101,7 +101,7 @@ tools/uninstall-task.ps1  删除计划任务
 ## 第一次部署
 
 1. **放令牌**：在仓库根目录建 `.token`，内容是一行 GitHub 令牌。
-   建议用 fine-grained token，只勾这个仓库的 `Contents: Read and write`（要开 Pages 的话再勾 `Pages: Read and write`）。
+   建议用 fine-grained token，只勾这个仓库的 `Contents: Read and write` 就够了。
 
 2. **确认远端**：
 
@@ -111,8 +111,8 @@ tools/uninstall-task.ps1  删除计划任务
 
    应该是 `https://github.com/ygsts2024/ygsts2024.github.io.git`。
 
-3. **开启 Pages**：仓库 Settings → Pages → Source 选 `Deploy from a branch`，分支 `main`、目录 `/ (root)`。
-   当前仓库还要在 Pages 页面点一次 `Enable`。
+3. **确认 Pages**：仓库 Settings → Pages，Source 应为 `Deploy from a branch`、分支 `main`、目录 `/ (root)`。
+   这个仓库已经开好了；如果哪天被关掉，按上面的选项重新保存一次即可。
 
 4. **注册计划任务**：
 

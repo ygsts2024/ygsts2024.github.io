@@ -127,7 +127,14 @@ try {
     [void](Invoke-Git @('rebase', '--abort'))
   }
 
-  # ---------- 5. 推送（重试 3 次） ----------
+  # ---------- 5. 没有新提交就不用推送 ----------
+  $pending = Invoke-Git @('rev-list', '--count', 'origin/main..HEAD')
+  if (-not $hasChanges -and $pending.Code -eq 0 -and $pending.Output -eq '0') {
+    Write-Log '没有新提交，跳过推送'
+    exit 0
+  }
+
+  # ---------- 6. 推送（重试 3 次） ----------
   $proxy = 'http://127.0.0.1:7897'
   $proxyReady = $false
   try {
