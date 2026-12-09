@@ -17,7 +17,9 @@
 param(
   [string]$RepoRoot = '',
   [switch]$NoPush,
-  [switch]$Quiet
+  [switch]$Quiet,
+  [int]$VerifyCount = 0,
+  [int]$VerifyIntervalSec = 15
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +29,7 @@ $LocalDir = Join-Path $RepoRoot '.local'
 if (-not (Test-Path -LiteralPath $LocalDir)) { New-Item -ItemType Directory -Force -Path $LocalDir | Out-Null }
 $LogFile = Join-Path $LocalDir 'publish.log'
 $TokenFile = Join-Path $RepoRoot '.token'
-$DataFiles = @('daily-log.json', 'daily-log.js')
+$DataFiles = @('daily-log.json', 'daily-log.js', 'daily-log-config.json')
 
 function Write-Log([string]$msg, [string]$level = 'INFO') {
   $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [' + $level + '] ' + $msg
@@ -129,7 +131,7 @@ try {
 
   # ---------- 5. 没有新提交就不用推送 ----------
   $pending = Invoke-Git @('rev-list', '--count', 'origin/main..HEAD')
-  if (-not $hasChanges -and $pending.Code -eq 0 -and $pending.Output -eq '0') {
+  if (-not $hasChanges -and $pending.Code -eq 0 -and $pending.Output -eq '0' -and $VerifyCount -eq 0) {
     Write-Log '没有新提交，跳过推送'
     exit 0
   }
@@ -169,6 +171,13 @@ try {
   Write-Log ('发布流程异常：' + $_.Exception.Message) 'ERROR'
 } finally {
   Pop-Location
+}
+
+# 一条龙收尾时再读取日志三次：只补晚到的变化，不重复提交相同数据。
+for ($verify = 1; $verify -le $VerifyCount; $verify++) {
+  Start-Sleep -Seconds $VerifyIntervalSec
+  Write-Log ("复查 $verify/$VerifyCount：重新读取日志并检查发布状态")
+  & $PSCommandPath -RepoRoot $RepoRoot -Quiet:$Quiet
 }
 
 exit 0

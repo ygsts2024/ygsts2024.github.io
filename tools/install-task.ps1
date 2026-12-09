@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   注册「每 15 分钟检查一次、有新的日常结果就推送」的计划任务。
@@ -15,11 +15,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
-$script = Join-Path $RepoRoot 'tools\publish.ps1'
+$script = Join-Path $RepoRoot 'tools\publish-hidden.vbs'
 if (-not (Test-Path -LiteralPath $script)) { throw "找不到 $script" }
 
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-  -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '" -Quiet') `
+$action = New-ScheduledTaskAction -Execute 'wscript.exe' `
+  -Argument ('"' + $script + '"') `
   -WorkingDirectory $RepoRoot
 
 $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) `

@@ -36,6 +36,16 @@ if (-not $LogDir) {
 
 $OutJson = Join-Path $RepoRoot 'daily-log.json'
 $OutJs = Join-Path $RepoRoot 'daily-log.js'
+$ExcludeFile = Join-Path $RepoRoot 'daily-log-config.json'
+$ExcludeDates = @()
+if (Test-Path -LiteralPath $ExcludeFile) {
+  try {
+    $excludeConfig = Get-Content -LiteralPath $ExcludeFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $ExcludeDates = @($excludeConfig.excludeDates)
+  } catch {
+    Write-Info "[warn] 日期排除配置读取失败：$($_.Exception.Message)"
+  }
+}
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $Invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
@@ -298,8 +308,12 @@ if (Test-Path -LiteralPath $OutJson) {
 }
 
 $merged = @{}
-foreach ($e in $oldLogs) { if ($e.date) { $merged[[string]$e.date] = $e } }
-foreach ($e in $newEntries) { $merged[$e.Date] = $e }
+foreach ($e in $oldLogs) {
+  if ($e.date -and $ExcludeDates -notcontains [string]$e.date) { $merged[[string]$e.date] = $e }
+}
+foreach ($e in $newEntries) {
+  if ($ExcludeDates -notcontains $e.Date) { $merged[$e.Date] = $e }
+}
 
 $sorted = $merged.Keys | Sort-Object -Descending | Select-Object -First $KeepDays
 
