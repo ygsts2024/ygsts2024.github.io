@@ -1,14 +1,22 @@
 {
-  "updatedAt": "2026-12-09T07:42:31.000Z",
+  "updatedAt": "2026-12-10T00:01:42.000Z",
   "keepDays": 30,
   "source": "zenless-zone-zero-onedragon",
   "logs": [
     {
-      "date": "2026-12-09",
-      "success": 2,
-      "fail": 0,
+      "date": "2026-12-10",
+      "success": 0,
+      "fail": 1,
       "accounts": [
-        { "name": "实例 01", "ok": true, "start": "2026-12-09T07:20:28.000Z", "durSec": 869 },
+        { "name": "实例 01", "ok": false, "start": "2026-12-10T00:00:55.000Z", "durSec": 46 }
+      ]
+    },
+    {
+      "date": "2026-12-09",
+      "success": 1,
+      "fail": 1,
+      "accounts": [
+        { "name": "实例 01", "ok": false, "start": "2026-12-09T07:48:15.000Z", "durSec": 288 },
         { "name": "实例 02", "ok": true, "start": "2026-12-09T07:34:57.000Z", "durSec": 360 }
       ]
     },
