@@ -1,8 +1,17 @@
 {
-  "updatedAt": "2026-12-11T00:25:37.000Z",
+  "updatedAt": "2026-12-11T16:12:17.000Z",
   "keepDays": 30,
   "source": "zenless-zone-zero-onedragon",
   "logs": [
+    {
+      "date": "2026-12-12",
+      "success": 2,
+      "fail": 0,
+      "accounts": [
+        { "name": "实例 01", "ok": true, "start": "2026-12-12T00:00:56.000Z", "durSec": 1077 },
+        { "name": "实例 02", "ok": true, "start": "2026-12-12T00:18:53.000Z", "durSec": 332 }
+      ]
+    },
     {
       "date": "2026-12-11",
       "success": 2,
