@@ -4,7 +4,7 @@
   解析「绝区零一条龙」的每日日志，生成站点用的 daily-log.json（以及给本地预览用的 daily-log.js）。
 
 .DESCRIPTION
-  数据来源：<一条龙目录>\.log\log.txt.YYYY-MM-DD（历史）与 log.txt（当天）。
+  归档按文件名定日，未轮转的 log.txt 按最后写入的本地日期定日，不能用发布当天。
   一条龙每跑完一轮会在日志里写「指令[ 一条龙 ] 执行成功」；中途关掉或报错则没有这行。
 
   规则：
@@ -12,7 +12,7 @@
   - 同一天同一实例跑了多次（补跑）只保留最后一次。
   - UID、账号、密码一律不读、不写，只公开实例编号、开始时间和耗时。
   - 只保留最近 $KeepDays 天，历史记录和旧 JSON 合并，日志被删也不会丢。
-  - 当天还有没跑完的实例时跳过当天，避免把「跑了一半」当成失败发出去。
+  - 只接受有明确成功或失败标记的轮次，不把文件末尾当作失败。
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\build-daily.ps1
@@ -43,7 +43,7 @@ if (Test-Path -LiteralPath $ExcludeFile) {
     $excludeConfig = Get-Content -LiteralPath $ExcludeFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $ExcludeDates = @($excludeConfig.excludeDates)
   } catch {
-    Write-Info "[warn] 日期排除配置读取失败：$($_.Exception.Message)"
+    throw '日期排除配置读取失败，停止发布'
   }
 }
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -78,9 +78,6 @@ function ConvertTo-JsonText([string]$value) {
 
 $LineRe = '^\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\] \[([^\]]+)\] \[[A-Z]+\]: (.*)$'
 
-# 这些模块的输出只说明启动器在跑，不代表一条龙还在执行
-$LauncherLoggers = @('runtime_launcher.py', 'git_service.py', 'launcher_update.py')
-
 function New-Segment([int]$instance, [datetime]$start) {
   return [pscustomobject]@{
     Instance = $instance
@@ -88,7 +85,6 @@ function New-Segment([int]$instance, [datetime]$start) {
     End      = $null
     Ok       = $false
     HasApps  = $false
-    Open     = $false
   }
 }
 
@@ -105,22 +101,21 @@ function Read-LogLines([string]$filePath) {
 }
 
 function Get-DaySegments([string]$filePath, [string]$dateStr) {
+  $snapshot = Get-Item -LiteralPath $filePath
   $lines = Read-LogLines -filePath $filePath
+  $after = Get-Item -LiteralPath $filePath
+  if ($after.LastWriteTimeUtc -ne $snapshot.LastWriteTimeUtc -or $after.Length -ne $snapshot.Length) {
+    throw '读取时日志正在变化，等待下一次发布'
+  }
   $dayStart = [datetime]::ParseExact($dateStr, 'yyyy-MM-dd', $Invariant)
-  $lastTs = $null
-  $lastRunTs = $null
+  if ($snapshot.Name -eq 'log.txt' -and $snapshot.LastWriteTime.Date -ne $dayStart) {
+    throw '读取时日志已轮转，等待下一次发布'
+  }
+  $now = Get-Date
   $instance = 1
   $session = $null
   $cur = $null
   $all = New-Object System.Collections.ArrayList
-
-  $addSegments = {
-    param($sess)
-    foreach ($seg in $sess.Segments) {
-      if ($null -eq $seg.End -and $null -ne $lastTs) { $seg.End = $lastTs }
-      [void]$all.Add($seg)
-    }
-  }
 
   foreach ($line in $lines) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -129,14 +124,19 @@ function Get-DaySegments([string]$filePath, [string]$dateStr) {
 
     $ts = $dayStart.AddHours([int]$m.Groups[1].Value).AddMinutes([int]$m.Groups[2].Value).AddSeconds([int]$m.Groups[3].Value).AddMilliseconds([int]$m.Groups[4].Value)
     $ts = [datetime]::SpecifyKind($ts, [System.DateTimeKind]::Local)
-    $lastTs = $ts
-    $logger = ($m.Groups[5].Value -split '\s+')[0]
-    if ($LauncherLoggers -notcontains $logger) { $lastRunTs = $ts }
+    if ($ts -gt $now) { throw "日志包含未来时间：$ts，停止本轮发布" }
+    if ($m.Groups[5].Value -match '^runtime_launcher\.py ' -and $line -match 'OneDragon 集成启动器') {
+      $session = $null
+      $cur = $null
+      $instance = 1
+      continue
+    }
 
     # 记录当前实例编号（一条龙在切换实例时也会打印）
     $im = [regex]::Match($line, '开始加载实例配置\s+(\d+)')
     if ($im.Success) {
       $newInstance = [int]$im.Groups[1].Value
+      $instance = $newInstance
       if ($null -ne $session) {
         if ($null -ne $cur -and $cur.HasApps) {
           $cur.End = $ts
@@ -145,14 +145,12 @@ function Get-DaySegments([string]$filePath, [string]$dateStr) {
         } elseif ($null -ne $cur) {
           $cur.Instance = $newInstance
         }
-      } else {
-        $instance = $newInstance
       }
       continue
     }
 
-    # 一条龙开始
-    if ($null -eq $session -and $line -match '指令\[ 一条龙 \] 节点 检测游戏窗口 返回状态') {
+    # 新的开始标记会丢弃上一轮没有终态的片段。
+    if ($line -match '指令\[ 一条龙 \] 节点 检测游戏窗口 返回状态') {
       $session = @{ Segments = (New-Object System.Collections.ArrayList); Ok = $false }
       $cur = New-Segment $instance $ts
       continue
@@ -180,46 +178,18 @@ function Get-DaySegments([string]$filePath, [string]$dateStr) {
         $cur = $null
       }
       foreach ($seg in $session.Segments) { $seg.Ok = $session.Ok }
-      & $addSegments $session
+      foreach ($seg in $session.Segments) {
+        if ($seg.End -ge $seg.Start) { [void]$all.Add($seg) }
+      }
       $session = $null
-      continue
     }
   }
-
-  # 日志结束时还没等到「执行成功」：说明被中断了
-  $openSession = $false
-  if ($null -ne $session) {
-    $openSession = $true
-    $endTs = $lastRunTs
-    if ($null -eq $endTs) { $endTs = $lastTs }
-    if ($null -ne $cur) {
-      $cur.End = $endTs
-      [void]$session.Segments.Add($cur)
-      $cur = $null
-    }
-    foreach ($seg in $session.Segments) {
-      $seg.Ok = $false
-      $seg.Open = $true
-      if ($null -eq $seg.End) { $seg.End = $endTs }
-    }
-    & $addSegments $session
-  }
-
-  return @{ Segments = $all; OpenSession = $openSession; LastTs = $lastTs }
+  # 文件结尾不是失败标记；未完成的轮次不参与汇总，包括归档日志。
+  return $all.ToArray()
 }
 
-# ---------- 汇总 ----------
-
-function Get-DayEntries([string]$dateStr, [string]$filePath, [int]$instanceCount) {
-  $parsed = Get-DaySegments -filePath $filePath -dateStr $dateStr
-  $segments = $parsed.Segments
-
-  $today = (Get-Date).ToString('yyyy-MM-dd', $Invariant)
-  if ($parsed.OpenSession -and $dateStr -eq $today) {
-    # 当天最后一段还没跑完：忽略它，只发布已经跑完的记录；一段都没有就等跑完再说
-    $segments = @($segments | Where-Object { -not $_.Open })
-  }
-
+function Get-DayEntries([string]$dateStr, [string]$filePath) {
+  $segments = @(Get-DaySegments -filePath $filePath -dateStr $dateStr)
   if ($segments.Count -eq 0) { return $null }
 
   # 同一实例多次运行只留最后一次（补跑覆盖）；切换实例时产生的空片段不参与比较
@@ -262,38 +232,30 @@ function Get-DayEntries([string]$dateStr, [string]$filePath, [int]$instanceCount
 # ---------- 主流程 ----------
 
 if (-not (Test-Path -LiteralPath $LogDir)) {
-  Write-Info "日志目录不存在：$LogDir"
-  exit 0
+  throw "日志目录不存在：$LogDir"
 }
 
-$todayStr = (Get-Date).ToString('yyyy-MM-dd', $Invariant)
-$files = New-Object System.Collections.ArrayList
-foreach ($f in (Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue)) {
+$files = @{}
+foreach ($f in (Get-ChildItem -LiteralPath $LogDir -File -ErrorAction Stop)) {
   if ($f.Name -match '^log\.txt\.(\d{4}-\d{2}-\d{2})$') {
-    [void]$files.Add([pscustomobject]@{ Date = $Matches[1]; Path = $f.FullName })
+    $files[$Matches[1]] = $f.FullName
   } elseif ($f.Name -eq 'log.txt') {
-    [void]$files.Add([pscustomobject]@{ Date = $todayStr; Path = $f.FullName })
+    # 午夜后直到首次写入前，活动文件仍是上一天的。相同日期以归档为准。
+    $day = $f.LastWriteTime.ToString('yyyy-MM-dd', $Invariant)
+    if (-not $files.ContainsKey($day)) { $files[$day] = $f.FullName }
   }
-}
-
-$instanceCount = 1
-$configDir = Join-Path (Split-Path -Parent $LogDir) 'config'
-if (Test-Path -LiteralPath $configDir) {
-  $n = (Get-ChildItem -LiteralPath $configDir -Directory -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match '^\d+$' }).Count
-  if ($n -gt 0) { $instanceCount = $n }
 }
 
 $newEntries = New-Object System.Collections.ArrayList
-foreach ($file in ($files | Sort-Object Date)) {
-  if ($Date -and $file.Date -ne $Date) { continue }
-  $entry = Get-DayEntries -dateStr $file.Date -filePath $file.Path -instanceCount $instanceCount
+foreach ($day in ($files.Keys | Sort-Object)) {
+  if (($Date -and $day -ne $Date) -or $ExcludeDates -contains $day) { continue }
+  $entry = Get-DayEntries -dateStr $day -filePath $files[$day]
   if ($null -eq $entry) {
-    Write-Info "[skip] $($file.Date) 没有完整的运行记录，跳过"
+    Write-Info "[skip] $day 没有完整的运行记录，跳过"
     continue
   }
   [void]$newEntries.Add($entry)
-  Write-Info "[ok] $($file.Date) 成功 $($entry.Success) / 失败 $($entry.Fail)"
+  Write-Info "[ok] $day 成功 $($entry.Success) / 失败 $($entry.Fail)"
 }
 
 # 旧数据合并（日志只留几天，历史要靠 JSON 自己攒）
@@ -303,7 +265,7 @@ if (Test-Path -LiteralPath $OutJson) {
     $old = Get-Content -LiteralPath $OutJson -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($old -and $old.logs) { $oldLogs = @($old.logs) }
   } catch {
-    Write-Info "[warn] 旧 daily-log.json 解析失败，按空文件处理：$($_.Exception.Message)"
+    throw '历史摘要解析失败，停止发布，防止历史丢失'
   }
 }
 

@@ -51,11 +51,20 @@ if (-not $git) {
   exit 0
 }
 
-# ---------- 1. 生成数据 ----------
+# 定时任务、结束事件和复查共用同一把锁，避免同时改写摘要和 Git 索引。
+try {
+  $guard = [IO.File]::Open((Join-Path $LocalDir 'publish.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+} catch {
+  Write-Log '无法取得发布锁，本轮跳过' 'WARN'
+  exit 0
+}
 try {
   & (Join-Path $PSScriptRoot 'build-daily.ps1') -RepoRoot $RepoRoot -Quiet:$Quiet
+  if ($LASTEXITCODE -ne 0) { throw '日志生成未完成' }
 } catch {
-  Write-Log ('生成 daily-log.json 失败：' + $_.Exception.Message) 'ERROR'
+  $guard.Dispose()
+  Write-Log ('生成失败，取消本轮发布：' + $_.Exception.Message) 'ERROR'
+  exit 0
 }
 
 Push-Location $RepoRoot
@@ -90,16 +99,22 @@ try {
   }
 
   # ---------- 2. 有变化才提交 ----------
-  [void](Invoke-Git (@('add', '--') + $DataFiles))
+  $added = Invoke-Git (@('add', '--') + $DataFiles)
+  if ($added.Code -ne 0) { throw '暂存摘要失败' }
   $staged = Invoke-Git (@('diff', '--cached', '--quiet', '--') + $DataFiles)
-  $hasChanges = ($staged.Code -ne 0)
+  if ($staged.Code -notin @(0, 1)) { throw '无法检查摘要差异' }
+  $hasChanges = ($staged.Code -eq 1)
 
-  $today = (Get-Date).ToString('yyyy-MM-dd')
+  # 从暂存的摘要差异读取实际变更日期，避免回填时把发布日期当运行日。
+  $delta = Invoke-Git @('diff', '--cached', '-U0', '--', 'daily-log.json')
+  if ($delta.Code -ne 0) { throw '日期检查失败' }
+  $days = @([regex]::Matches($delta.Output, '(?m)^[+-]\s*"date":\s*"([0-9-]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+  $today = if ($days.Count) { $days -join ',' } else { '摘要更新' }
   if ($hasChanges) {
     $msg = 'chore(daily): ' + $today + ' 日常结果'
-    $commit = Invoke-Git @('commit', '-m', $msg)
+    $commit = Invoke-Git (@('commit', '--only', '-m', $msg, '--') + $DataFiles)
     if ($commit.Code -ne 0) {
-      Write-Log ('提交失败：' + $commit.Output) 'ERROR'
+      throw ('提交失败：' + $commit.Output)
     } else {
       Write-Log ('已提交：' + $msg)
     }
@@ -170,6 +185,7 @@ try {
 } catch {
   Write-Log ('发布流程异常：' + $_.Exception.Message) 'ERROR'
 } finally {
+  $guard.Dispose()
   Pop-Location
 }
 
