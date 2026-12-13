@@ -1,5 +1,5 @@
 window.__DAILY_LOG__ = {
-  "updatedAt": "2026-12-13T04:12:19.000Z",
+  "updatedAt": "2026-12-13T04:14:27.000Z",
   "keepDays": 30,
   "source": "zenless-zone-zero-onedragon",
   "logs": [
@@ -10,7 +10,7 @@ window.__DAILY_LOG__ = {
       "accounts": [
         { "name": "实例 01", "ok": true, "start": "2026-12-13T00:00:55.000Z", "durSec": 1138 },
         { "name": "实例 02", "ok": true, "start": "2026-12-13T00:19:53.000Z", "durSec": 299 },
-        { "name": "实例 03", "ok": false, "start": "2026-12-13T01:12:45.000Z", "durSec": 10773 }
+        { "name": "实例 03", "ok": false, "start": "2026-12-13T04:14:26.000Z", "durSec": 0 }
       ]
     },
     {
