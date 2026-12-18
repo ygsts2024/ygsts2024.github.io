@@ -407,3 +407,11 @@ code {
   *, *::before, *::after { animation: none !important; transition: none !important; }
   html { scroll-behavior: auto; }
 }
+.attempts { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; color:var(--text-dim); }
+.attempts summary { cursor:pointer; color:#abc3ff; width:fit-content; }
+.attempts div { display:grid; grid-template-columns:auto 1fr auto auto; gap:10px; margin-top:10px; font-variant-numeric:tabular-nums; }
+.attempts .success { color:#6ee7b7; }
+.attempts .fail { color:#fda4af; }
+.attempts .running { color:#abc3ff; }
+.attempts .interrupted, .attempts .unknown, .badge.pending { color:#ffd28e; }
+.badge.pending { background:rgba(245,158,11,.12); }

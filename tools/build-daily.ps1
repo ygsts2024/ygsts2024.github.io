@@ -1,341 +1,184 @@
 ﻿#Requires -Version 5.1
-<#
-.SYNOPSIS
-  解析「绝区零一条龙」的每日日志，生成站点用的 daily-log.json（以及给本地预览用的 daily-log.js）。
-
-.DESCRIPTION
-  归档按文件名定日，未轮转的 log.txt 按最后写入的本地日期定日，不能用发布当天。
-  一条龙每跑完一轮会在日志里写「指令[ 一条龙 ] 执行成功」；中途关掉或报错则没有这行。
-
-  规则：
-  - 一个「实例」= 一条龙配置里的一个账号（config\01、config\02……）。
-  - 同一天同一实例跑了多次（补跑）只保留最后一次。
-  - UID、账号、密码一律不读、不写，只公开实例编号、开始时间和耗时。
-  - 只保留最近 $KeepDays 天，历史记录和旧 JSON 合并，日志被删也不会丢。
-  - 只接受有明确成功或失败标记的轮次，不把文件末尾当作失败。
-
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\build-daily.ps1
-  powershell -ExecutionPolicy Bypass -File tools\build-daily.ps1 -Date 2026-12-04
-#>
-param(
-  [string]$RepoRoot = '',
-  [string]$LogDir = '',
-  [string]$Date = '',
-  [int]$KeepDays = 30,
-  [switch]$Quiet
-)
-
-$ErrorActionPreference = 'Stop'
-
-if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
-if (-not $LogDir) {
-  if ($env:ZZZ_LOG_DIR) { $LogDir = $env:ZZZ_LOG_DIR }
-  else { $LogDir = 'D:\zenlesszonezero\.log' }
+param([string]$RepoRoot=(Split-Path $PSScriptRoot), [string]$LogDir=$env:ZZZ_LOG_DIR,
+  [string]$Date='', [ValidateRange(1,3650)][int]$KeepDays=30, [switch]$Quiet, [switch]$Full)
+$ErrorActionPreference='Stop'
+if(!$LogDir){$LogDir='D:\zenlesszonezero\.log'}
+$RepoRoot=(Resolve-Path $RepoRoot).Path
+$localDir=Join-Path $RepoRoot '.local'
+[void][IO.Directory]::CreateDirectory($localDir)
+$config=Join-Path $RepoRoot 'daily-log-config.json'
+$exclude=@()
+if(Test-Path $config){
+  $cfg=Get-Content $config -Raw -Encoding UTF8 | ConvertFrom-Json
+  if($cfg.excludeDates -isnot [array] -or @($cfg.excludeDates | Where-Object {$_ -notmatch '^\d{4}-\d\d-\d\d$'}).Count){throw '配置无效'}
+  $exclude=$cfg.excludeDates
 }
-
-$OutJson = Join-Path $RepoRoot 'daily-log.json'
-$OutJs = Join-Path $RepoRoot 'daily-log.js'
-$ExcludeFile = Join-Path $RepoRoot 'daily-log-config.json'
-$ExcludeDates = @()
-if (Test-Path -LiteralPath $ExcludeFile) {
-  try {
-    $excludeConfig = Get-Content -LiteralPath $ExcludeFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    $ExcludeDates = @($excludeConfig.excludeDates)
-  } catch {
-    throw '日期排除配置读取失败，停止发布'
+function Save-Text([string]$path,[string]$value){
+  if([IO.File]::Exists($path) -and [IO.File]::ReadAllText($path) -ceq $value){return}
+  $temp=Join-Path $localDir ([guid]::NewGuid().ToString())
+  [IO.File]::WriteAllText($temp,$value)
+  Move-Item -LiteralPath $temp -Destination $path -Force
+}
+function Format-Utc([datetime]$time){$time.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')}
+# 仅缓存时间、事件类型和实例编号。每天首次检查重新扫描全部文件。
+function Read-Events([IO.FileInfo]$file,[string]$day){
+  $cache=Join-Path $localDir ($file.Name+'.events.json')
+  $key="v2|$($file.FullName)|$day|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)|$(Get-Date -Format yyyyMMdd)"
+  if(!$Full -and (Test-Path $cache)){
+    try {
+      $saved=Get-Content $cache -Raw -Encoding UTF8 | ConvertFrom-Json
+      if($saved.key -ceq $key -and $saved.events -is [array]){return $saved.events}
+    } catch {}
   }
+  if(!$Quiet){Write-Host "扫描 $day"}
+  $events=New-Object Collections.ArrayList
+  $stream=[IO.File]::Open($file.FullName,'Open','Read','ReadWrite, Delete')
+  try{
+    $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
+    $latest=''
+    while($null -ne ($line=$reader.ReadLine())){
+      if($line -notmatch '^\[(\d\d:\d\d:\d\d\.\d{3})\] \[([^\]]+)\] \[[A-Z]+\]: (.*)$'){continue}
+      $time=$Matches[1]; $src=$Matches[2]; $msg=$Matches[3]
+      if($time -gt $latest){$latest=$time}
+      if($src -like 'runtime_launcher.py *' -and $msg -match 'OneDragon 集成启动器'){$kind='restart'}
+      elseif($msg -match '开始加载实例配置\s+(\d+)'){$kind='id'+$Matches[1]}
+      elseif($msg -match '^指令\[ 一条龙 \] 节点 检测游戏窗口 返回状态'){$kind='start'}
+      elseif($msg -match '^指令\[ 执行应用组 .* \] 节点 .*-> 执行应用 '){$kind='app'}
+      elseif($msg -match '^指令\[ 一条龙 \] 执行成功'){$kind='success'}
+      elseif($msg -match '^指令\[ 一条龙 \] 执行失败'){$kind='fail'}
+      else{continue}
+      [void]$events.Add("$time $kind")
+    }
+    if($latest){[void]$events.Add("$latest check")}
+  }finally{$stream.Dispose()}
+  $after=Get-Item $file.FullName
+  if($after.Length -ne $file.Length -or $after.LastWriteTimeUtc -ne $file.LastWriteTimeUtc){throw '日志正在变化'}
+  Save-Text $cache (ConvertTo-Json -InputObject @{key=$key;events=$events.ToArray()} -Compress)
+  return $events.ToArray()
 }
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$Invariant = [System.Globalization.CultureInfo]::InvariantCulture
-
-function Write-Info([string]$msg) {
-  if (-not $Quiet) { Write-Host ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $msg) }
+function Get-LogFiles {
+  $map=@{}
+  foreach($f in Get-ChildItem $LogDir -File -Filter 'log.txt*'){
+    if($f.Name -match '^log\.txt\.(\d{4}-\d\d-\d\d)$'){$map[$Matches[1]]=$f}
+    elseif($f.Name -eq 'log.txt'){
+      $day=$f.LastWriteTime.ToString('yyyy-MM-dd')
+      if(!$map.ContainsKey($day)){$map[$day]=$f}
+    }
+  }
+  return $map
 }
-
-# ---------- JSON 输出（手写，避免不同 PowerShell 版本格式不一致） ----------
-
-function ConvertTo-JsonText([string]$value) {
-  $sb = New-Object System.Text.StringBuilder
-  foreach ($ch in $value.ToCharArray()) {
-    switch ([int]$ch) {
-      34 { [void]$sb.Append('\"'); continue }   # "
-      92 { [void]$sb.Append('\\'); continue }   # \
-      10 { [void]$sb.Append('\n'); continue }
-      13 { [void]$sb.Append('\r'); continue }
-      9 { [void]$sb.Append('\t'); continue }
-      default {
-        if ([int]$ch -lt 32) { [void]$sb.Append(('\u{0:x4}' -f [int]$ch)) }
-        else { [void]$sb.Append($ch) }
-        continue
+$files=Get-LogFiles
+if(!$files.Count){throw '未找到日志'}
+$now=Get-Date
+$rows=@{}
+function Add-Run([string]$day,[string]$name,$start,[string]$status,$duration,[bool]$apps=$true){
+  if($exclude -contains $day){return}
+  if($day -notmatch '^\d{4}-\d\d-\d\d$' -or $name -notmatch '^实例 \d+$' -or $status -cnotin 'success','fail','running','interrupted','unknown'){throw '历史记录无效'}
+  $stamp=([datetime]$start).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z')
+  if(!$rows.ContainsKey($day)){$rows[$day]=@{}}
+  $run=[ordered]@{name=$name;start=$stamp;status=$status;durSec=$null}
+  if($null -ne $duration){$run.durSec=[int]$duration}
+  if(!$apps){$run["noApps"]=$true}
+  $rows[$day]["$name $stamp"]=$run
+}
+$json=Join-Path $RepoRoot 'daily-log.json'
+if(Test-Path $json){
+  $old=Get-Content $json -Raw -Encoding UTF8 | ConvertFrom-Json
+  if($old.logs -isnot [array]){throw '历史摘要无效'}
+  foreach($d in $old.logs){
+    if($d.runs){
+      foreach($r in $d.runs){
+        $st=$r.status
+        if($st -eq 'running' -and (!$Date -or $Date -eq $d.date)){$st='unknown'}
+        Add-Run $d.date $r.name $r.start $st $r.durSec (!$r.noApps)
       }
+    }else{
+      foreach($a in $d.accounts){Add-Run $d.date $a.name $a.start $(if($a.ok){'success'}else{'fail'}) $a.durSec}
     }
   }
-  return '"' + $sb.ToString() + '"'
 }
-
-# ---------- 日志解析 ----------
-
-$LineRe = '^\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\] \[([^\]]+)\] \[[A-Z]+\]: (.*)$'
-
-function New-Segment([int]$instance, [datetime]$start) {
-  return [pscustomobject]@{
-    Instance = $instance
-    Start    = $start
-    End      = $null
-    Ok       = $false
-    HasApps  = $false
-  }
-}
-
-function Read-LogLines([string]$filePath) {
-  # 日志正被一条龙写入时也要能读：允许共享读写
-  $stream = New-Object System.IO.FileStream($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-  try {
-    $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8, $true)
-    $text = $reader.ReadToEnd()
-    return $text -split "`r?`n"
-  } finally {
-    $stream.Dispose()
-  }
-}
-
-function Get-DaySegments([string]$filePath, [string]$dateStr) {
-  $snapshot = Get-Item -LiteralPath $filePath
-  $lines = Read-LogLines -filePath $filePath
-  $after = Get-Item -LiteralPath $filePath
-  if ($after.LastWriteTimeUtc -ne $snapshot.LastWriteTimeUtc -or $after.Length -ne $snapshot.Length) {
-    throw '读取时日志正在变化，等待下一次发布'
-  }
-  $dayStart = [datetime]::ParseExact($dateStr, 'yyyy-MM-dd', $Invariant)
-  if ($snapshot.Name -eq 'log.txt' -and $snapshot.LastWriteTime.Date -ne $dayStart) {
-    throw '读取时日志已轮转，等待下一次发布'
-  }
-  $now = Get-Date
-  $instance = 1
-  $session = $null
-  $cur = $null
-  $all = New-Object System.Collections.ArrayList
-
-  foreach ($line in $lines) {
-    if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $m = [regex]::Match($line, $LineRe)
-    if (-not $m.Success) { continue }
-
-    $ts = $dayStart.AddHours([int]$m.Groups[1].Value).AddMinutes([int]$m.Groups[2].Value).AddSeconds([int]$m.Groups[3].Value).AddMilliseconds([int]$m.Groups[4].Value)
-    $ts = [datetime]::SpecifyKind($ts, [System.DateTimeKind]::Local)
-    if ($ts -gt $now) { throw "日志包含未来时间：$ts，停止本轮发布" }
-    if ($m.Groups[5].Value -match '^runtime_launcher\.py ' -and $line -match 'OneDragon 集成启动器') {
-      $session = $null
-      $cur = $null
-      $instance = 1
-      continue
-    }
-
-    # 记录当前实例编号（一条龙在切换实例时也会打印）
-    $im = [regex]::Match($line, '开始加载实例配置\s+(\d+)')
-    if ($im.Success) {
-      $newInstance = [int]$im.Groups[1].Value
-      $instance = $newInstance
-      if ($null -ne $session) {
-        if ($null -ne $cur -and $cur.HasApps) {
-          $cur.End = $ts
-          [void]$session.Segments.Add($cur)
-          $cur = New-Segment $newInstance $ts
-        } elseif ($null -ne $cur) {
-          $cur.Instance = $newInstance
-        }
+# 同一轮跨文件时保留实例与开始日期，切换后没执行应用的收尾片段不重复计数。
+$segments=New-Object Collections.ArrayList
+function Finish-Round([string]$status,[datetime]$end){
+  if(!$segments.Count){return}
+  if(!$Date -or $Date -eq $origin){
+    foreach($part in $segments){
+      if(!$part.apps -and $segments.Count -gt 1 -and @($segments|Where-Object {$_.id -eq $part.id -and $_.apps}).Count){continue}
+      $dur=$null
+      if($status -in 'success','fail'){
+        $stop=if($part.stop){$part.stop}else{$end}
+        if($stop -lt $part.start){throw '时间顺序异常'}
+        $dur=[int][math]::Round(($stop-$part.start).TotalSeconds)
       }
-      continue
+      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $status $dur $part.apps
     }
-
-    # 新的开始标记会丢弃上一轮没有终态的片段。
-    if ($line -match '指令\[ 一条龙 \] 节点 检测游戏窗口 返回状态') {
-      $session = @{ Segments = (New-Object System.Collections.ArrayList); Ok = $false }
-      $cur = New-Segment $instance $ts
-      continue
-    }
-
-    # 应用组里跑过应用：算这个实例真的跑了
-    if ($null -ne $cur -and $line -match '指令\[ 执行应用组 .* \] 节点 .*-> 执行应用 ') {
-      $cur.HasApps = $true
-      continue
-    }
-
-    # 一条龙结束
-    if ($null -ne $session) {
-      if ($line -match '指令\[ 一条龙 \] 执行成功') {
-        $session.Ok = $true
-      } elseif ($line -match '指令\[ 一条龙 \] 执行失败') {
-        $session.Ok = $false
-      } else {
-        continue
+  }
+  $segments.Clear()
+}
+$id=1
+$previous=$null
+foreach($day in ($files.Keys|Sort-Object)){
+  $base=[datetime]::ParseExact($day,'yyyy-MM-dd',$null)
+  if($previous -and $base -ne $previous.AddDays(1)){Finish-Round unknown $now; $id=1}
+  $previous=$base
+  foreach($event in (Read-Events $files[$day] $day)){
+    $clock,$kind=$event.Split(' ')
+    $ts=$base.Add([timespan]::Parse($clock))
+    if($ts -gt $now){throw '日志包含未来时间'}
+    if($kind -eq 'restart'){Finish-Round interrupted $ts; $id=1}
+    elseif($kind -eq 'start'){
+      Finish-Round interrupted $ts
+      $origin=$day
+      [void]$segments.Add(@{id=$id;start=$ts;apps=$false})
+    }elseif($kind -match '^id(\d+)$'){
+      $id=[int]$Matches[1]
+      if($segments.Count){
+        if($segments[-1].apps){
+          $segments[-1].stop=$ts
+          [void]$segments.Add(@{id=$id;start=$ts;apps=$false})
+        }else{$segments[-1].id=$id}
       }
-      if ($null -ne $cur) {
-        if ($null -eq $cur.Start) { $cur.Start = $ts }
-        $cur.End = $ts
-        [void]$session.Segments.Add($cur)
-        $cur = $null
-      }
-      foreach ($seg in $session.Segments) { $seg.Ok = $session.Ok }
-      foreach ($seg in $session.Segments) {
-        if ($seg.End -ge $seg.Start) { [void]$all.Add($seg) }
-      }
-      $session = $null
+    }elseif($kind -eq 'app' -and $segments.Count){$segments[-1].apps=$true}
+    elseif($kind -in 'success','fail'){Finish-Round $kind $ts}
+  }
+}
+if($segments.Count){
+  $state='unknown'
+  $recent=($now-$files[$day].LastWriteTime).TotalMinutes -lt 30
+  try{
+    $active=Get-CimInstance Win32_Process -Filter "Name LIKE 'OneDragon%' OR Name LIKE 'python%'" |
+      Where-Object {$_.ExecutablePath -like 'D:\zenlesszonezero\*' -or $_.CommandLine -match 'zzz_od[\\/]|D:\\zenlesszonezero\\'}
+    if($active -and $recent){$state='running'}
+    elseif(!$active -and !$recent){$state='interrupted'}
+  }catch{}
+  Finish-Round $state $now
+}
+$after=Get-LogFiles
+if($files.Count -ne $after.Count){throw '日志发生轮转'}
+foreach($day in $files.Keys){
+  foreach($prop in 'FullName','LastWriteTimeUtc','Length'){
+    if($after[$day].$prop -ne $files[$day].$prop){throw '日志发生变化'}
+  }
+}
+$logs=@(foreach($day in ($rows.Keys|Sort-Object -Descending|Select-Object -First $KeepDays)){
+  $runs=@($rows[$day].Values|Sort-Object {$_.start},{$_.name})
+  $final=@{}
+  $preferred=@($runs|Where-Object {!$_.noApps -and $_.status -in "success","fail"}|ForEach-Object {$_.name})
+  foreach($r in $runs){
+    if($r.status -in 'success','fail' -and (!$r.noApps -or $preferred -notcontains $r.name)){
+      $final[$r.name]=[ordered]@{name=$r.name;ok=($r.status -eq 'success');start=$r.start;durSec=$r.durSec}
     }
   }
-  # 文件结尾不是失败标记；未完成的轮次不参与汇总，包括归档日志。
-  return $all.ToArray()
+  $accounts=@(foreach($name in ($final.Keys|Sort-Object)){$final[$name]})
+  $ok=@($accounts|Where-Object {$_.ok}).Count
+  [ordered]@{date=$day;success=$ok;fail=($accounts.Count-$ok);accounts=$accounts;runs=$runs}
+})
+$data=[ordered]@{updatedAt=(Format-Utc $now);keepDays=$KeepDays;source='zenless-zone-zero-onedragon';logs=$logs}
+if($old -and $old.keepDays -eq $KeepDays -and (ConvertTo-Json -InputObject $old.logs -Depth 9 -Compress) -ceq (ConvertTo-Json -InputObject $logs -Depth 9 -Compress)){
+  $data.updatedAt=Format-Utc ([datetime]$old.updatedAt)
 }
+$body=ConvertTo-Json -InputObject $data -Depth 9 -Compress
+Save-Text $json $body
+Save-Text (Join-Path $RepoRoot 'daily-log.js') ('window.__DAILY_LOG__ = '+$body+';')
 
-function Get-DayEntries([string]$dateStr, [string]$filePath) {
-  $segments = @(Get-DaySegments -filePath $filePath -dateStr $dateStr)
-  if ($segments.Count -eq 0) { return $null }
 
-  # 同一实例多次运行只留最后一次（补跑覆盖）；切换实例时产生的空片段不参与比较
-  $byInstance = @{}
-  foreach ($seg in $segments) {
-    $key = [int]$seg.Instance
-    if (-not $byInstance.ContainsKey($key)) { $byInstance[$key] = @() }
-    $byInstance[$key] = @($byInstance[$key]) + $seg
-  }
-
-  $accounts = New-Object System.Collections.ArrayList
-  foreach ($key in ($byInstance.Keys | Sort-Object)) {
-    $runs = @($byInstance[$key])
-    $withApps = @($runs | Where-Object { $_.HasApps })
-    $pool = if ($withApps.Count -gt 0) { $withApps } else { $runs }
-    $seg = $pool | Sort-Object { $_.Start } | Select-Object -Last 1
-
-    $name = '实例 ' + $key.ToString('00')
-    $dur = $null
-    if ($null -ne $seg.Start -and $null -ne $seg.End) {
-      $dur = [Math]::Max(0, [int]([Math]::Round(($seg.End - $seg.Start).TotalSeconds)))
-    }
-    [void]$accounts.Add([pscustomobject]@{
-      Name   = $name
-      Ok     = [bool]$seg.Ok
-      Start  = [datetime]::SpecifyKind($seg.Start, [System.DateTimeKind]::Local)
-      DurSec = $dur
-    })
-  }
-
-  $okCount = @($accounts | Where-Object { $_.Ok }).Count
-  return [pscustomobject]@{
-    Date     = $dateStr
-    Success  = $okCount
-    Fail     = $accounts.Count - $okCount
-    Accounts = $accounts
-  }
-}
-
-# ---------- 主流程 ----------
-
-if (-not (Test-Path -LiteralPath $LogDir)) {
-  throw "日志目录不存在：$LogDir"
-}
-
-$files = @{}
-foreach ($f in (Get-ChildItem -LiteralPath $LogDir -File -ErrorAction Stop)) {
-  if ($f.Name -match '^log\.txt\.(\d{4}-\d{2}-\d{2})$') {
-    $files[$Matches[1]] = $f.FullName
-  } elseif ($f.Name -eq 'log.txt') {
-    # 午夜后直到首次写入前，活动文件仍是上一天的。相同日期以归档为准。
-    $day = $f.LastWriteTime.ToString('yyyy-MM-dd', $Invariant)
-    if (-not $files.ContainsKey($day)) { $files[$day] = $f.FullName }
-  }
-}
-
-$newEntries = New-Object System.Collections.ArrayList
-foreach ($day in ($files.Keys | Sort-Object)) {
-  if (($Date -and $day -ne $Date) -or $ExcludeDates -contains $day) { continue }
-  $entry = Get-DayEntries -dateStr $day -filePath $files[$day]
-  if ($null -eq $entry) {
-    Write-Info "[skip] $day 没有完整的运行记录，跳过"
-    continue
-  }
-  [void]$newEntries.Add($entry)
-  Write-Info "[ok] $day 成功 $($entry.Success) / 失败 $($entry.Fail)"
-}
-
-# 旧数据合并（日志只留几天，历史要靠 JSON 自己攒）
-$oldLogs = @()
-if (Test-Path -LiteralPath $OutJson) {
-  try {
-    $old = Get-Content -LiteralPath $OutJson -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($old -and $old.logs) { $oldLogs = @($old.logs) }
-  } catch {
-    throw '历史摘要解析失败，停止发布，防止历史丢失'
-  }
-}
-
-$merged = @{}
-foreach ($e in $oldLogs) {
-  if ($e.date -and $ExcludeDates -notcontains [string]$e.date) { $merged[[string]$e.date] = $e }
-}
-foreach ($e in $newEntries) {
-  if ($ExcludeDates -notcontains $e.Date) { $merged[$e.Date] = $e }
-}
-
-$sorted = $merged.Keys | Sort-Object -Descending | Select-Object -First $KeepDays
-
-# 生成 JSON 文本
-$sb = New-Object System.Text.StringBuilder
-[void]$sb.Append("{`n")
-[void]$sb.Append('  "updatedAt": ' + (ConvertTo-JsonText ((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z', $Invariant))) + ",`n")
-[void]$sb.Append('  "keepDays": ' + $KeepDays + ",`n")
-[void]$sb.Append('  "source": ' + (ConvertTo-JsonText 'zenless-zone-zero-onedragon') + ",`n")
-[void]$sb.Append("  `"logs`": [`n")
-
-$logParts = New-Object System.Collections.ArrayList
-foreach ($dateKey in $sorted) {
-  $e = $merged[$dateKey]
-  $acctParts = New-Object System.Collections.ArrayList
-  foreach ($a in @($e.accounts)) {
-    $startIso = ''
-    if ($a.start) {
-      $dt = [datetime]$a.start
-      $startIso = ([datetime]::SpecifyKind($dt, [System.DateTimeKind]::Local)).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z', $Invariant)
-    }
-    $dur = if ($null -ne $a.durSec) { [int]$a.durSec } else { $null }
-    $durText = if ($null -ne $dur) { $dur } else { 'null' }
-    [void]$acctParts.Add("        { `"name`": " + (ConvertTo-JsonText ([string]$a.name)) +
-      ', "ok": ' + ($(if ($a.ok) { 'true' } else { 'false' })) +
-      ', "start": ' + (ConvertTo-JsonText $startIso) +
-      ', "durSec": ' + $durText + ' }')
-  }
-  $acctText = if ($acctParts.Count -gt 0) { "`n" + ($acctParts -join ",`n") + "`n      " } else { '' }
-  [void]$logParts.Add("    {`n      `"date`": " + (ConvertTo-JsonText ([string]$e.date)) +
-    ",`n      `"success`": $([int]$e.success),`n      `"fail`": $([int]$e.fail),`n      `"accounts`": [" + $acctText + "]`n    }")
-}
-if ($logParts.Count -gt 0) {
-  [void]$sb.Append(($logParts -join ",`n"))
-  [void]$sb.Append("`n")
-}
-[void]$sb.Append("  ]`n}`n")
-$jsonText = $sb.ToString()
-
-# 内容没变就不动文件，避免定时任务每次运行都发一次空提交
-function Get-JsonBody([string]$text) {
-  if (-not $text) { return '' }
-  $lines = $text -split "`n" | Where-Object { $_ -notmatch '^\s*"updatedAt"\s*:' }
-  return ($lines -join "`n").Trim()
-}
-
-$needWrite = $true
-if ((Test-Path -LiteralPath $OutJson) -and (Test-Path -LiteralPath $OutJs)) {
-  try {
-    $existingText = [System.IO.File]::ReadAllText($OutJson, [System.Text.Encoding]::UTF8)
-    if ((Get-JsonBody $existingText) -eq (Get-JsonBody $jsonText)) { $needWrite = $false }
-  } catch { }
-}
-
-if ($needWrite) {
-  [System.IO.File]::WriteAllText($OutJson, $jsonText, $Utf8NoBom)
-  [System.IO.File]::WriteAllText($OutJs, ('window.__DAILY_LOG__ = ' + $jsonText.Trim() + ';' + "`n"), $Utf8NoBom)
-  Write-Info "已写入 $OutJson（共 $($sorted.Count) 天）"
-} else {
-  Write-Info "数据没变化，保持原样（共 $($sorted.Count) 天）"
-}
-
-exit 0

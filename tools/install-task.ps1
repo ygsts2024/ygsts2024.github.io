@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   注册「每 15 分钟检查一次、有新的日常结果就推送」的计划任务。
@@ -10,25 +10,24 @@
 param(
   [string]$RepoRoot = '',
   [int]$IntervalMinutes = 15,
-  [string]$TaskName = 'ygsts2024-daily-publish'
+  [string]$TaskName = 'ygsts2024-independent-publish'
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
-$script = Join-Path $RepoRoot 'tools\publish-hidden.vbs'
+$script = Join-Path $RepoRoot 'tools\publish.ps1'
 if (-not (Test-Path -LiteralPath $script)) { throw "找不到 $script" }
 
-$action = New-ScheduledTaskAction -Execute 'wscript.exe' `
-  -Argument ('"' + $script + '"') `
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+  -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script + '" -Quiet') `
   -WorkingDirectory $RepoRoot
 
 $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) `
-  -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
-  -RepetitionDuration (New-TimeSpan -Days 3650)
+  -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
 
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
   -MultipleInstances IgnoreNew `
-  -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
+  -ExecutionTimeLimit (New-TimeSpan -Minutes 12) -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 3) `
   -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries
 

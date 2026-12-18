@@ -27,7 +27,7 @@ daily-log.js     （直接双击 index.html 时的本地预览用）
         │
         │  tools\publish.ps1
         ▼
-git add / commit / pull --rebase / push
+git add / commit / fetch + rebase / push
         │
         ▼
 GitHub Pages（main 分支根目录）
@@ -61,103 +61,20 @@ GitHub Pages（main 分支根目录）
 
 ## 日常结果怎么判定
 
-| 情况 | 记录 |
-| --- | --- |
-| 日志出现 `指令[ 一条龙 ] 执行成功` | 这个实例 `ok: true` |
-| 开始了但一直没等到「执行成功」（关掉、崩溃、报错） | `ok: false` |
-| 当天还没跑完 | 当天先不写，等跑完再生成 |
-| 同一天同一实例跑了多次（补跑） | 只留最后一次 |
-| 日志里根本没有一条龙 | 跳过那一天，不写 0/0 的假记录 |
+按本机时间合并相邻的日志文件，归档看文件名，活动文件看最后写入日期。跨午夜归到整轮开始日。保留最近 30 个有记录的日期，排除 daily-log-config.json 中的 excludeDates。
 
-实例编号来自一条龙的配置目录（`config\01`、`config\02`……），按顺序显示为「实例 01」「实例 02」。
+每天的 runs 保存各次尝试。accounts 按实例取有明确成功或失败标记的最后一次，优先取执行过应用的记录。noApps 表示没找到应用执行标记。所有实例沿用整轮结果，成功率只计算 accounts。旧日志已轮转时只能保留已有摘要。
 
-## 隐私
+未结束就重启或开始新一轮，记为中断。文件末尾未结束且最近 30 分钟写过日志、有相关进程，记为运行中。超过 30 分钟且未检测到进程，推断为中断。其余情况待确认。状态只反映采集时刻。
 
-- 不读取、不写入账号、密码、UID、原始日志。
-- 公开的只有实例编号、开始时间和耗时。
-- `.token`、`.tools`、`.local` 都在 `.gitignore` 里，不会进仓库。
+## 发布和排障
 
----
+用 Windows PowerShell 5.1 运行 tools/install-task.ps1，注册 ygsts2024-independent-publish。用户登录后每 15 分钟检查一次，失败每隔 3 分钟重试，最多两次。卸载用 tools/uninstall-task.ps1。
 
-## 目录
+Git Credential Manager 使用 Windows 当前用户的凭据，按仓库路径区分。为 GitHub HTTPS 远端设置 credential.provider=generic、credential.useHttpPath=true 和 credential.helper=manager 后，使用 git credential approve 从标准输入保存仅具有本站内容读写权限的令牌。不要把令牌写入命令行、仓库或日志。
 
-```
-index.html            页面
-assets/style.css      样式
-assets/app.js         渲染逻辑
-favicon.svg
-404.html
-daily-log.json        数据（脚本生成）
-daily-log.js          同一份数据，给 file:// 预览用（脚本生成）
-tools/build-daily.ps1 解析日志 → 生成数据
-tools/publish.ps1     生成 + 提交 + 推送
-tools/publish.cmd     双击运行的入口
-tools/install-task.ps1    注册每 15 分钟检查一次的计划任务
-tools/uninstall-task.ps1  删除计划任务
-.tools/mingit/        便携版 git（不在仓库里）
-.token                GitHub 令牌（不在仓库里）
-```
-
-## 第一次部署
-
-1. **放令牌**：在仓库根目录建 `.token`，内容是一行 GitHub 令牌。
-   建议用 fine-grained token，只勾这个仓库的 `Contents: Read and write` 就够了。
-
-2. **确认远端**：
-
-   ```powershell
-   .\.tools\mingit\cmd\git.exe remote -v
-   ```
-
-   应该是 `https://github.com/ygsts2024/ygsts2024.github.io.git`。
-
-3. **确认 Pages**：仓库 Settings → Pages，Source 应为 `Deploy from a branch`、分支 `main`、目录 `/ (root)`。
-   这个仓库已经开好了；如果哪天被关掉，按上面的选项重新保存一次即可。
-
-4. **注册计划任务**：
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File tools\install-task.ps1
-   ```
-
-   之后每 15 分钟检查一次日志，有新结果才提交和推送。
-
-## 常用命令
-
-```powershell
-# 只生成数据（不推送）
-powershell -ExecutionPolicy Bypass -File tools\build-daily.ps1
-
-# 重新生成某一天
-powershell -ExecutionPolicy Bypass -File tools\build-daily.ps1 -Date 2026-12-04
-
-# 生成 + 提交 + 推送
-powershell -ExecutionPolicy Bypass -File tools\publish.ps1
-
-# 只提交不推送
-powershell -ExecutionPolicy Bypass -File tools\publish.ps1 -NoPush
-
-# 查看计划任务
-Get-ScheduledTask -TaskName ygsts2024-daily-publish
-```
-
-日志在 `.local\publish.log`。
-
-## 本地预览
-
-直接双击 `index.html` 就能看：页面读不到 `daily-log.json` 时会自动改用 `daily-log.js`，数据是一样的。
-
-## 排障
-
-| 现象 | 先查 |
-| --- | --- |
-| 页面显示「还没有任何记录」 | 打开 `daily-log.json` 看 `logs` 是不是空；再跑一次 `build-daily.ps1` 看输出 |
-| 今天的数据一直不出现 | 一条龙是不是还没跑完；`.local\publish.log` 里有没有 `[skip]` |
-| `push 失败` | `.token` 是否有效、是否过期；仓库是不是被改名 |
-| 拉取冲突 | 脚本会自动 `rebase --abort` 并保留本地提交，手动 `git pull --rebase` 处理一次 |
-| 提交历史里出现无关文件 | 把文件加进 `.gitignore`；发布脚本只 add 两个数据文件 |
-
-## 参考
-
-- 发布链路思路：`C:\Users\Administrator\Desktop\PUBLISH-GUIDE.md`
-- 参考站点：<https://hanburger-xlh.github.io/#daily>
+- tools/build-daily.ps1 只生成数据，支持 -Date yyyy-MM-dd 和 -Full。按文件大小和修改时间复用本地事件缓存，每日首次扫描全部文件。
+- tools/publish.ps1 只提交三份 daily-log 数据和配置文件，-NoPush 只提交到本地。下次即使数据没变，也会检查未推送提交。存在其他文件的本地提交时请单独审核和推送。拉取冲突时保留本地提交并停止推送。
+- .local/publish-status.json 记录检查、解析、推送时间、已发布版本、待推送标志、连续失败次数和最近错误。详细记录见 .local/publish.log。两者均不公开。页面只显示摘要变化时间和最近结束时间。
+- 返回码 0 表示完成，10 表示解析异常，11 表示未来时间，20 表示提交失败，21 表示拉取或合并失败，22 表示推送失败，30 表示配置或认证异常，31 表示无法取得锁。
+- tools/test-daily.ps1 在临时仓库中验证统计和本地提交。双击 index.html 可通过 daily-log.js 预览。

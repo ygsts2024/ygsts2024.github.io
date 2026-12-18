@@ -1,199 +1,128 @@
 ﻿#Requires -Version 5.1
-<#
-.SYNOPSIS
-  生成 daily-log.json 并推送到 GitHub Pages 仓库。
-
-.DESCRIPTION
-  流程：解析日志 → 有变化才提交 → 拉取远端 → 推送。
-  任何一步失败都只记录日志、返回 0，不阻断后续流程（和参考站的做法一致）。
-
-  身份验证：优先读环境变量 GITHUB_TOKEN，其次读仓库根目录的 .token 文件。
-  .token 只放本机，已在 .gitignore 里，不会被提交。
-
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\publish.ps1
-  powershell -ExecutionPolicy Bypass -File tools\publish.ps1 -NoPush
-#>
-param(
-  [string]$RepoRoot = '',
-  [switch]$NoPush,
-  [switch]$Quiet,
-  [int]$VerifyCount = 0,
-  [int]$VerifyIntervalSec = 15
-)
-
-$ErrorActionPreference = 'Stop'
-
-if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
-$LocalDir = Join-Path $RepoRoot '.local'
-if (-not (Test-Path -LiteralPath $LocalDir)) { New-Item -ItemType Directory -Force -Path $LocalDir | Out-Null }
-$LogFile = Join-Path $LocalDir 'publish.log'
-$TokenFile = Join-Path $RepoRoot '.token'
-$DataFiles = @('daily-log.json', 'daily-log.js', 'daily-log-config.json')
-
-function Write-Log([string]$msg, [string]$level = 'INFO') {
-  $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] [' + $level + '] ' + $msg
-  if (-not $Quiet) { Write-Host $line }
-  try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 } catch { }
+param([string]$RepoRoot=(Split-Path $PSScriptRoot),[switch]$Quiet,[switch]$NoPush)
+$ErrorActionPreference='Stop'
+$RepoRoot=(Resolve-Path $RepoRoot).Path
+$dir=Join-Path $RepoRoot '.local'
+[void][IO.Directory]::CreateDirectory($dir)
+$path=Join-Path $dir 'publish-status.json'
+$files=@('daily-log.json','daily-log.js','daily-log-config.json')
+function Write-Log([string]$message){
+  $line="[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $message"
+  if(!$Quiet){Write-Host $line}
+  Add-Content (Join-Path $dir 'publish.log') $line -Encoding UTF8
 }
-
-function Resolve-Git {
-  $bundled = Join-Path $RepoRoot '.tools\mingit\cmd\git.exe'
-  if (Test-Path -LiteralPath $bundled) { return $bundled }
-  $cmd = Get-Command git -ErrorAction SilentlyContinue
-  if ($cmd) { return $cmd.Source }
-  return $null
+function Get-Stamp {[datetime]::UtcNow.ToString('o')}
+function Save-Status {
+  [IO.File]::WriteAllText("$path.tmp",($state|ConvertTo-Json))
+  Move-Item "$path.tmp" $path -Force
 }
-
-$git = Resolve-Git
-if (-not $git) {
-  Write-Log '找不到 git：请把便携版放在 .tools\mingit，或把 git 加入 PATH' 'ERROR'
-  exit 0
+function Invoke-Repo([string[]]$arguments){
+  $ErrorActionPreference='Continue'
+  $out=& $git @arguments 2>&1
+  if($LASTEXITCODE -ne 0){
+    if(($out -join ' ') -match 'Authentication failed|403 forbidden|error: 403|error: 401|could not read Username|Invalid username'){throw '认证失败'}
+    throw 'Git 执行失败'
+  }
+  return $out|Where-Object {$_ -is [string]}
 }
-
-# 定时任务、结束事件和复查共用同一把锁，避免同时改写摘要和 Git 索引。
-try {
-  $guard = [IO.File]::Open((Join-Path $LocalDir 'publish.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-} catch {
-  Write-Log '无法取得发布锁，本轮跳过' 'WARN'
-  exit 0
+function Get-Pending {
+  $count=Invoke-Repo @('rev-list','--count','origin/main..HEAD')
+  return ([int]$count -gt 0)
 }
-try {
-  & (Join-Path $PSScriptRoot 'build-daily.ps1') -RepoRoot $RepoRoot -Quiet:$Quiet
-  if ($LASTEXITCODE -ne 0) { throw '日志生成未完成' }
-} catch {
-  $guard.Dispose()
-  Write-Log ('生成失败，取消本轮发布：' + $_.Exception.Message) 'ERROR'
-  exit 0
+try{$guard=[IO.File]::Open("$dir\publish.lock",'OpenOrCreate','ReadWrite','None')}
+catch [IO.IOException]{Write-Log '[WARN] 发布锁占用'; exit 31}
+$code=30
+$old=$null
+if(Test-Path $path){try{$old=Get-Content $path -Raw -Encoding UTF8|ConvertFrom-Json}catch{}}
+$state=[ordered]@{
+  checkedAt=Get-Stamp; parsedAt=$old.parsedAt; pushedAt=$old.pushedAt
+  publishedCommit=$old.publishedCommit; pending=$old.pending
+  failures=[int]$old.failures; error=$null; exitCode=$null; stage='checking'
 }
-
 Push-Location $RepoRoot
-try {
-  $env:GIT_TERMINAL_PROMPT = '0'
-  $env:GIT_ASKPASS = ''
-
-  function Invoke-Git([string[]]$gitArgs) {
-    # git 的正常信息也走 stderr，这里重定向到临时文件，避免被当成 PowerShell 异常
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $errFile = Join-Path $LocalDir 'git-stderr.tmp'
-    try {
-      $output = & $git @gitArgs 2>$errFile
-      $code = $LASTEXITCODE
-      $errText = ''
-      if (Test-Path -LiteralPath $errFile) { $errText = [System.IO.File]::ReadAllText($errFile, [System.Text.Encoding]::UTF8).Trim() }
-    } finally {
-      $ErrorActionPreference = $prevEap
-      Remove-Item -LiteralPath $errFile -ErrorAction SilentlyContinue
+try{
+  Save-Status
+  $git=Join-Path $RepoRoot '.tools\mingit\cmd\git.exe'
+  if(!(Test-Path $git)){$git=(Get-Command git.exe).Source}
+  $env:GIT_TERMINAL_PROMPT='0'
+  $env:GCM_INTERACTIVE='never'
+  if((Invoke-Repo @('branch','--show-current')) -ne 'main'){throw '分支异常'}
+  foreach($mark in 'rebase-merge','rebase-apply','MERGE_HEAD','CHERRY_PICK_HEAD'){
+    if(Test-Path ".git\$mark"){throw '仓库正在合并'}
+  }
+  $state.pending=Get-Pending
+  $code=10
+  if(!(Test-Path daily-log-config.json)){throw '配置无效'}
+  & "$PSScriptRoot\build-daily.ps1" -RepoRoot $RepoRoot -Quiet:$Quiet
+  $state.parsedAt=Get-Stamp
+  $code=20
+  Invoke-Repo (@('add','--')+$files)|Out-Null
+  if(Invoke-Repo (@('diff','--cached','--name-only','--')+$files)){
+    Invoke-Repo (@('commit','--only','-m','chore(daily): 更新日常记录','--')+$files)|Out-Null
+    Write-Log '[INFO] 已提交日常记录'
+  }
+  $state.pending=Get-Pending
+  $state.stage='local'
+  if($state.pending -and !$NoPush){
+    $code=30
+    $remote='^https://github\.com/ygsts2024/ygsts2024\.github\.io(?:\.git)?$'
+    foreach($direction in @('fetch','push')){
+      $opts=@('remote','get-url')
+      if($direction -eq 'push'){$opts+='--push'}
+      $urls=@(Invoke-Repo ($opts+@('--all','origin')))
+      if($urls.Count -ne 1 -or $urls[0] -notmatch $remote){throw '远端异常'}
     }
-    $all = (@($output) | ForEach-Object { [string]$_ }) -join "`n"
-    if ($errText) { $all = ($all + "`n" + $errText).Trim() }
-    return [pscustomobject]@{ Code = $code; Output = $all.Trim() }
-  }
-
-  # 仓库还没初始化时直接退出，避免产生奇怪的状态
-  $check = Invoke-Git @('rev-parse', '--is-inside-work-tree')
-  if ($check.Code -ne 0) {
-    Write-Log '当前目录不是 git 仓库，先初始化再用本脚本' 'ERROR'
-    exit 0
-  }
-
-  # ---------- 2. 有变化才提交 ----------
-  $added = Invoke-Git (@('add', '--') + $DataFiles)
-  if ($added.Code -ne 0) { throw '暂存摘要失败' }
-  $staged = Invoke-Git (@('diff', '--cached', '--quiet', '--') + $DataFiles)
-  if ($staged.Code -notin @(0, 1)) { throw '无法检查摘要差异' }
-  $hasChanges = ($staged.Code -eq 1)
-
-  # 从暂存的摘要差异读取实际变更日期，避免回填时把发布日期当运行日。
-  $delta = Invoke-Git @('diff', '--cached', '-U0', '--', 'daily-log.json')
-  if ($delta.Code -ne 0) { throw '日期检查失败' }
-  $days = @([regex]::Matches($delta.Output, '(?m)^[+-]\s*"date":\s*"([0-9-]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
-  $today = if ($days.Count) { $days -join ',' } else { '摘要更新' }
-  if ($hasChanges) {
-    $msg = 'chore(daily): ' + $today + ' 日常结果'
-    $commit = Invoke-Git (@('commit', '--only', '-m', $msg, '--') + $DataFiles)
-    if ($commit.Code -ne 0) {
-      throw ('提交失败：' + $commit.Output)
-    } else {
-      Write-Log ('已提交：' + $msg)
+    # 凭据交给 Windows 管理，限定到当前仓库，避免出现在命令行。
+    $auth=@('-c','credential.helper=','-c','credential.helper=manager','-c','credential.useHttpPath=true','-c','credential.provider=generic')
+    $state.stage='sync'
+    Save-Status
+    $code=21
+    try{Invoke-Repo ($auth+@('fetch','origin','main'))|Out-Null}
+    catch{
+      if($_.Exception.Message -eq '认证失败'){throw}
+      $auth+=@('-c','http.proxy=http://127.0.0.1:7897')
+      Invoke-Repo ($auth+@('fetch','origin','main'))|Out-Null
     }
-  } else {
-    Write-Log '数据没有变化，不提交'
-  }
-
-  if ($NoPush) { exit 0 }
-
-  # ---------- 3. 读取 token ----------
-  $token = $env:GITHUB_TOKEN
-  if (-not $token -and (Test-Path -LiteralPath $TokenFile)) {
-    $token = (Get-Content -LiteralPath $TokenFile -Raw -Encoding UTF8).Trim()
-  }
-  if (-not $token) {
-    Write-Log '没有 GITHUB_TOKEN 也没有 .token，跳过推送' 'WARN'
-    exit 0
-  }
-
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('x-access-token:' + $token))
-  $auth = 'http.https://github.com/.extraheader=AUTHORIZATION: basic ' + $b64
-
-  # ---------- 4. 拉取远端 ----------
-  $pull = Invoke-Git @('-c', $auth, 'pull', '--rebase', '--autostash', 'origin', 'main')
-  if ($pull.Code -ne 0) {
-    Write-Log ('拉取失败（继续尝试推送）：' + $pull.Output) 'WARN'
-    [void](Invoke-Git @('rebase', '--abort'))
-  }
-
-  # ---------- 5. 没有新提交就不用推送 ----------
-  $pending = Invoke-Git @('rev-list', '--count', 'origin/main..HEAD')
-  if (-not $hasChanges -and $pending.Code -eq 0 -and $pending.Output -eq '0' -and $VerifyCount -eq 0) {
-    Write-Log '没有新提交，跳过推送'
-    exit 0
-  }
-
-  # ---------- 6. 推送（重试 3 次） ----------
-  $proxy = 'http://127.0.0.1:7897'
-  $proxyReady = $false
-  try {
-    $client = New-Object System.Net.Sockets.TcpClient
-    $proxyReady = $client.ConnectAsync('127.0.0.1', 7897).Wait(800)
-    $client.Dispose()
-  } catch { $proxyReady = $false }
-
-  $pushed = $false
-  for ($attempt = 1; $attempt -le 3; $attempt++) {
-    $pushArgs = @('-c', $auth)
-    if ($attempt -eq 3 -and $proxyReady) { $pushArgs += @('-c', ('http.proxy=' + $proxy), '-c', ('https.proxy=' + $proxy)) }
-    $pushArgs += @('push', 'origin', 'main')
-
-    $push = Invoke-Git $pushArgs
-    if ($push.Code -eq 0) {
-      Write-Log 'push 成功'
-      $pushed = $true
-      break
+    # 仅允许明确批准的站点版本与常规数据补发。
+    $approval=Join-Path $dir 'approved-release.txt'
+    $approved=if(Test-Path $approval){(Get-Content $approval -Raw).Trim()}else{''}
+    foreach($rev in (Invoke-Repo @('rev-list','origin/main..HEAD'))){
+      if($rev -eq $approved){continue}
+      $paths=Invoke-Repo @('diff-tree','--no-commit-id','--name-only','-r','-m',$rev)
+      if(@($paths|Where-Object {$_ -and $_ -notin $files}).Count){throw '存在非数据提交'}
     }
-    Write-Log ("push 第 $attempt 次失败：" + $push.Output) 'WARN'
-    if ($attempt -lt 3) { Start-Sleep -Seconds 15 }
-  }
-
-  if (-not $pushed) {
-    Write-Log 'push 仍失败，保留本地提交，稍后重试' 'ERROR'
-  }
-
-  $status = Invoke-Git @('status', '--porcelain')
-  if ($status.Output) { Write-Log ('工作区还有未提交文件：' + $status.Output) 'WARN' }
-} catch {
-  Write-Log ('发布流程异常：' + $_.Exception.Message) 'ERROR'
-} finally {
-  $guard.Dispose()
-  Pop-Location
+    if(Invoke-Repo @('rev-list','--max-count=1','HEAD..origin/main')){
+      if(Invoke-Repo @('status','--porcelain','--untracked-files=no')){throw '工作区有改动'}
+      try{Invoke-Repo @('rebase','origin/main')|Out-Null}
+      catch{
+        if((Test-Path .git/rebase-merge) -or (Test-Path .git/rebase-apply)){Invoke-Repo @('rebase','--abort')|Out-Null}
+        throw
+      }
+    }
+    $state.pending=Get-Pending
+    if($state.pending){
+      $code=22
+      Invoke-Repo ($auth+@('push','origin','main'))|Out-Null
+      $state.pushedAt=Get-Stamp
+      $state.pending=$false
+      Write-Log '[INFO] push 成功'
+    }
+  }else{Write-Log '[INFO] 跳过推送'}
+  if(!$state.pending){$state.publishedCommit=Invoke-Repo @('rev-parse','origin/main')}
+  $state.stage=if($state.pending){'pending'}else{'synced'}
+  $state.failures=0
+  $code=0
+}catch{
+  if($_.Exception.Message -eq '日志包含未来时间'){$code=11}
+  if($_.Exception.Message -in '认证失败','配置无效'){$code=30}
+  $reasons=@{10='日志或历史摘要读取失败';11='日志时间超前';20='提交失败';21='拉取失败或有冲突';22='推送失败';30='配置、分支或认证异常'}
+  $state.error=$reasons[$code]
+  if($_.Exception.Message -in '存在非数据提交','工作区有改动','远端异常','日志正在变化','日志发生轮转','日志发生变化'){$state.error=$_.Exception.Message}
+  $state.stage='failed'
+  $state.failures++
+  Write-Log "[ERROR] $code $($state.error)"
+}finally{
+  $state.exitCode=$code
+  try{Save-Status}finally{$guard.Dispose(); Pop-Location}
 }
-
-# 一条龙收尾时再读取日志三次：只补晚到的变化，不重复提交相同数据。
-for ($verify = 1; $verify -le $VerifyCount; $verify++) {
-  Start-Sleep -Seconds $VerifyIntervalSec
-  Write-Log ("复查 $verify/$VerifyCount：重新读取日志并检查发布状态")
-  & $PSCommandPath -RepoRoot $RepoRoot -Quiet:$Quiet
-}
-
-exit 0
+exit $code

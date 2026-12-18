@@ -85,7 +85,7 @@
   }
 
   function accountName(acct) {
-    return acct && (acct.name || acct.uid) ? String(acct.name || acct.uid) : '未知实例';
+    return acct && (acct.name) ? String(acct.name) : '未知实例';
   }
 
   /* ---------------- 统计 ---------------- */
@@ -114,15 +114,19 @@
       if (newest.date === today) {
         var ok = Number(newest.success) || 0;
         var bad = Number(newest.fail) || 0;
-        if (bad > 0) {
+        if (!ok && !bad) {
+          stats.todayText = '未结算';
+          stats.todaySub = summary(newest);
+        } else if (bad > 0) {
           stats.todayText = '失败 ' + bad;
           stats.todayClass = 'bad';
-          stats.todaySub = ok > 0 ? ('成功 ' + ok + ' 个实例') : '这次没跑完';
+          stats.todaySub = ok > 0 ? ('成功 ' + ok + ' 个实例') : '成功 0 个实例';
         } else {
           stats.todayText = '成功' ;
           stats.todayClass = 'ok';
           stats.todaySub = ok + ' 个实例 · ' + fmtDurShort(dayTotals(newest));
         }
+        if ((ok || bad) && summary(newest)) stats.todaySub += ' · ' + summary(newest);
       } else if (newest.date === localDateStr(new Date(Date.now() - 86400000))) {
         stats.todaySub = '今天还没跑 · 昨天已记录';
       }
@@ -220,6 +224,25 @@
     document.getElementById('chart').innerHTML = html;
   }
 
+  var labels = {success:'成功',fail:'失败',running:'运行中',interrupted:'中断',unknown:'待确认'};
+  function summary(day) {
+    return ['running','interrupted','unknown'].map(function (s) {
+      var n = (day.runs || []).filter(function (r) { return r.status === s; }).length;
+      return n ? labels[s] + ' ' + n : '';
+    }).filter(Boolean).join(' · ');
+  }
+
+  function attempts(day) {
+    var runs = day.runs || [];
+    if (!runs.length || (runs.length === day.accounts.length && !summary(day))) return '';
+    return '<details class="attempts"><summary>运行明细 · ' + runs.length + ' 条</summary>' +
+      runs.map(function (r) {
+        return '<div><time>' + esc(fmtTime(r.start)) + '</time><span>' + esc(accountName(r)) +
+          (r.noApps ? ' · 未见应用记录' : '') + '</span><span>' + esc(fmtDurShort(r.durSec)) +
+          '</span><b class="' + esc(r.status) + '">' + esc(labels[r.status] || '待确认') + '</b></div>';
+      }).join('') + '</details>';
+  }
+
   function renderList(logs) {
     var today = localDateStr(new Date());
     var list = document.getElementById('daily-list');
@@ -240,6 +263,7 @@
       var badges = '<span class="badge ok">成功 ' + (Number(day.success) || 0) + '</span>';
       if (bad) badges += '<span class="badge bad">失败 ' + Number(day.fail) + '</span>';
 
+      if (summary(day)) badges += '<span class="badge pending">' + esc(summary(day)) + '</span>';
       var accounts = (day.accounts || []).map(function (a) {
         var ok = a && a.ok !== false;
         var time = fmtTime(a && a.start);
@@ -260,7 +284,7 @@
           (total != null ? '<span class="day-total">总耗时 ' + esc(fmtDurShort(total)) + '</span>' : '') +
         '</div>' +
         (accounts ? '<ul class="accounts">' + accounts + '</ul>' : '') +
-        '</article>';
+        attempts(day) + '</article>';
     }).join('');
   }
 
@@ -269,9 +293,15 @@
     state.data = data;
 
     var updated = fmtUpdated(data.updatedAt);
+    var end = 0;
+    logs.forEach(function (day) {
+      (day.runs || day.accounts || []).forEach(function (r) {
+        if (r.durSec != null && Date.parse(r.start)) end = Math.max(end, Date.parse(r.start) + r.durSec * 1000);
+      });
+    });
     var keep = Number(data.keepDays) || 30;
     document.getElementById('daily-status').textContent =
-      '绝区零一条龙 · 每日自动记录 · 保留最近 ' + keep + ' 天' + (updated ? ' · 更新于 ' + updated : '');
+      '绝区零一条龙 · 每日自动记录 · 保留最近 ' + keep + ' 天' + (updated ? ' · 数据更新 ' + updated : '') + (end ? ' · 最近结束 ' + fmtUpdated(new Date(end).toISOString()) : '');
     document.getElementById('footer-updated').textContent = updated ? ('数据更新于 ' + updated) : '';
 
     if (!logs.length) {
@@ -282,7 +312,7 @@
     }
 
     renderStats(logs);
-    renderChart(logs);
+    renderChart(logs.filter(function (d) { return d.accounts.length; }));
     renderList(logs);
   }
 

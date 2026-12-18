@@ -4,7 +4,7 @@
   删除每日发布计划任务。
 #>
 param(
-  [string]$TaskName = 'ygsts2024-daily-publish'
+  [string]$TaskName = 'ygsts2024-independent-publish'
 )
 
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
