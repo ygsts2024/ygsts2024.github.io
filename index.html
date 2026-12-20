@@ -25,6 +25,7 @@
   </a>
   <nav class="tabs" aria-label="页面导航">
     <button type="button" class="tab active" data-view="daily">日常</button>
+    <button type="button" class="tab" data-view="shortcuts">快捷方式</button>
     <button type="button" class="tab" data-view="about">关于</button>
   </nav>
 </header>
@@ -39,15 +40,6 @@
     </div>
 
     <div class="status-line" id="daily-status">正在加载记录…</div>
-
-    <section class="shortcuts" aria-labelledby="shortcuts-title">
-      <h2 id="shortcuts-title">常用网站</h2>
-      <a class="shortcut-link" href="https://cn.bing.com/" target="_blank" rel="noopener noreferrer">
-        <span class="shortcut-mark" aria-hidden="true">B</span>
-        <span class="shortcut-name">必应</span>
-        <span class="shortcut-url">cn.bing.com</span>
-      </a>
-    </section>
 
     <div class="daily-wrap">
       <div class="stats" id="stats" hidden>
@@ -86,6 +78,18 @@
         还没有任何记录。<br>
         跑完一次「一条龙」日常后，这里会自动出现。
       </div>
+    </div>
+  </section>
+
+  <!-- ========== 快捷方式 ========== -->
+  <section class="view" id="view-shortcuts">
+    <div class="shortcuts-page">
+      <h1>快捷方式</h1>
+      <a class="shortcut-link" href="https://cn.bing.com/" target="_blank" rel="noopener noreferrer">
+        <span class="shortcut-mark" aria-hidden="true">B</span>
+        <span class="shortcut-name">必应</span>
+        <span class="shortcut-url">cn.bing.com</span>
+      </a>
     </div>
   </section>
 

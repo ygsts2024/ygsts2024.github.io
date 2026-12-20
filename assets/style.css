@@ -174,17 +174,17 @@ code {
   color: var(--text-faint);
 }
 
-.shortcuts {
+.shortcuts-page {
   max-width: 760px;
-  margin: 18px auto 0;
-  padding: 0 22px;
+  min-height: 58vh;
+  margin: 0 auto;
+  padding: 44px 22px 72px;
 }
 
-.shortcuts h2 {
-  margin-bottom: 8px;
-  color: var(--text-dim);
-  font-size: 12px;
-  font-weight: 600;
+.shortcuts-page h1 {
+  margin-bottom: 18px;
+  font-size: 24px;
+  font-weight: 650;
 }
 
 .shortcut-link {
