@@ -361,7 +361,7 @@
   /* ---------------- 交互 ---------------- */
 
   function switchView(name) {
-    var valid = ['daily', 'about'];
+    var valid = ['daily', 'shortcuts', 'about'];
     if (valid.indexOf(name) < 0) name = 'daily';
     document.querySelectorAll('.tab').forEach(function (btn) {
       btn.classList.toggle('active', btn.dataset.view === name);
@@ -369,7 +369,7 @@
     document.querySelectorAll('.view').forEach(function (view) {
       view.classList.toggle('active', view.id === 'view-' + name);
     });
-    if (history.replaceState) history.replaceState(null, '', name === 'daily' ? './' : '#about');
+    if (history.replaceState) history.replaceState(null, '', name === 'daily' ? './' : '#' + name);
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
@@ -377,7 +377,8 @@
     btn.addEventListener('click', function () { switchView(btn.dataset.view); });
   });
 
-  if (location.hash === '#about') switchView('about');
+  var initialView = location.hash.slice(1);
+  if (initialView) switchView(initialView);
 
   init();
 })();
