@@ -23,7 +23,7 @@ function Format-Utc([datetime]$time){$time.ToUniversalTime().ToString('yyyy-MM-d
 # 仅缓存时间、事件类型和实例编号。每天首次检查重新扫描全部文件。
 function Read-Events([IO.FileInfo]$file,[string]$day){
   $cache=Join-Path $localDir ($file.Name+'.events.json')
-  $key="v2|$($file.FullName)|$day|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)|$(Get-Date -Format yyyyMMdd)"
+  $key="v4|$($file.FullName)|$day|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)|$(Get-Date -Format yyyyMMdd)"
   if(!$Full -and (Test-Path $cache)){
     try {
       $saved=Get-Content $cache -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -36,16 +36,24 @@ function Read-Events([IO.FileInfo]$file,[string]$day){
   try{
     $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
     $latest=''
+    $pendingFail=''
     while($null -ne ($line=$reader.ReadLine())){
+      $prevFail=$pendingFail
+      $pendingFail=''
       if($line -notmatch '^\[(\d\d:\d\d:\d\d\.\d{3})\] \[([^\]]+)\] \[[A-Z]+\]: (.*)$'){continue}
       $time=$Matches[1]; $src=$Matches[2]; $msg=$Matches[3]
       if($time -gt $latest){$latest=$time}
       if($src -like 'runtime_launcher.py *' -and $msg -match 'OneDragon 集成启动器'){$kind='restart'}
       elseif($msg -match '开始加载实例配置\s+(\d+)'){$kind='id'+$Matches[1]}
       elseif($msg -match '^指令\[ 一条龙 \] 节点 检测游戏窗口 返回状态'){$kind='start'}
+      elseif($msg -match '^指令\[ 执行应用组 one_dragon \] 节点 .* -> 执行应用 .*返回状态 下一个$'){
+        if($prevFail){[void]$events.Add("$time appfail:$prevFail")}
+        $kind='app'
+      }
       elseif($msg -match '^指令\[ 执行应用组 .* \] 节点 .*-> 执行应用 '){$kind='app'}
       elseif($msg -match '^指令\[ 一条龙 \] 执行成功'){$kind='success'}
       elseif($msg -match '^指令\[ 一条龙 \] 执行失败'){$kind='fail'}
+      elseif($msg -match '^指令\[ (.+?) \] 执行失败'){$pendingFail=$Matches[1]; continue}
       else{continue}
       [void]$events.Add("$time $kind")
     }
@@ -71,14 +79,17 @@ $files=Get-LogFiles
 if(!$files.Count){throw '未找到日志'}
 $now=Get-Date
 $rows=@{}
-function Add-Run([string]$day,[string]$name,$start,[string]$status,$duration,[bool]$apps=$true){
+function Add-Run([string]$day,[string]$name,$start,[string]$status,$duration,[bool]$apps=$true,$failedApps=@()){
   if($exclude -contains $day){return}
   if($day -notmatch '^\d{4}-\d\d-\d\d$' -or $name -notmatch '^实例 \d+$' -or $status -cnotin 'success','fail','running','interrupted','unknown'){throw '历史记录无效'}
+  $failedApps=@($failedApps|Where-Object {$_})
+  if($status -eq 'success' -and $failedApps.Count){$status='fail'}
   $stamp=([datetime]$start).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z')
   if(!$rows.ContainsKey($day)){$rows[$day]=@{}}
   $run=[ordered]@{name=$name;start=$stamp;status=$status;durSec=$null}
   if($null -ne $duration){$run.durSec=[int]$duration}
   if(!$apps){$run["noApps"]=$true}
+  if($failedApps.Count){$run["failedApps"]=$failedApps}
   $rows[$day]["$name $stamp"]=$run
 }
 $json=Join-Path $RepoRoot 'daily-log.json'
@@ -90,10 +101,10 @@ if(Test-Path $json){
       foreach($r in $d.runs){
         $st=$r.status
         if($st -eq 'running' -and (!$Date -or $Date -eq $d.date)){$st='unknown'}
-        Add-Run $d.date $r.name $r.start $st $r.durSec (!$r.noApps)
+        Add-Run $d.date $r.name $r.start $st $r.durSec (!$r.noApps) $r.failedApps
       }
     }else{
-      foreach($a in $d.accounts){Add-Run $d.date $a.name $a.start $(if($a.ok){'success'}else{'fail'}) $a.durSec}
+      foreach($a in $d.accounts){Add-Run $d.date $a.name $a.start $(if($a.ok){'success'}else{'fail'}) $a.durSec $true $a.failedApps}
     }
   }
 }
@@ -110,7 +121,7 @@ function Finish-Round([string]$status,[datetime]$end){
         if($stop -lt $part.start){throw '时间顺序异常'}
         $dur=[int][math]::Round(($stop-$part.start).TotalSeconds)
       }
-      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $status $dur $part.apps
+      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $status $dur $part.apps $part.failed
     }
   }
   $segments.Clear()
@@ -122,23 +133,24 @@ foreach($day in ($files.Keys|Sort-Object)){
   if($previous -and $base -ne $previous.AddDays(1)){Finish-Round unknown $now; $id=1}
   $previous=$base
   foreach($event in (Read-Events $files[$day] $day)){
-    $clock,$kind=$event.Split(' ')
+    $clock,$kind=$event.Split(' ',2)
     $ts=$base.Add([timespan]::Parse($clock))
     if($ts -gt $now){throw '日志包含未来时间'}
     if($kind -eq 'restart'){Finish-Round interrupted $ts; $id=1}
     elseif($kind -eq 'start'){
       Finish-Round interrupted $ts
       $origin=$day
-      [void]$segments.Add(@{id=$id;start=$ts;apps=$false})
+      [void]$segments.Add(@{id=$id;start=$ts;apps=$false;failed=@()})
     }elseif($kind -match '^id(\d+)$'){
       $id=[int]$Matches[1]
       if($segments.Count){
         if($segments[-1].apps){
           $segments[-1].stop=$ts
-          [void]$segments.Add(@{id=$id;start=$ts;apps=$false})
+          [void]$segments.Add(@{id=$id;start=$ts;apps=$false;failed=@()})
         }else{$segments[-1].id=$id}
       }
     }elseif($kind -eq 'app' -and $segments.Count){$segments[-1].apps=$true}
+    elseif($kind -match '^appfail:(.+)$' -and $segments.Count){$segments[-1].failed=@($segments[-1].failed)+$Matches[1]}
     elseif($kind -in 'success','fail'){Finish-Round $kind $ts}
   }
 }
@@ -166,7 +178,9 @@ $logs=@(foreach($day in ($rows.Keys|Sort-Object -Descending|Select-Object -First
   $preferred=@($runs|Where-Object {!$_.noApps -and $_.status -in "success","fail"}|ForEach-Object {$_.name})
   foreach($r in $runs){
     if($r.status -in 'success','fail' -and (!$r.noApps -or $preferred -notcontains $r.name)){
-      $final[$r.name]=[ordered]@{name=$r.name;ok=($r.status -eq 'success');start=$r.start;durSec=$r.durSec}
+      $acct=[ordered]@{name=$r.name;ok=($r.status -eq 'success');start=$r.start;durSec=$r.durSec}
+      if($r.failedApps){$acct['failedApps']=@($r.failedApps)}
+      $final[$r.name]=$acct
     }
   }
   $accounts=@(foreach($name in ($final.Keys|Sort-Object)){$final[$name]})

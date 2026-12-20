@@ -238,7 +238,6 @@
     return '<details class="attempts"><summary>运行明细 · ' + runs.length + ' 条</summary>' +
       runs.map(function (r) {
         return '<div><time>' + esc(fmtTime(r.start)) + '</time><span>' + esc(accountName(r)) +
-          (r.noApps ? ' · 未见应用记录' : '') + '</span><span>' + esc(fmtDurShort(r.durSec)) +
           '</span><b class="' + esc(r.status) + '">' + esc(labels[r.status] || '待确认') + '</b></div>';
       }).join('') + '</details>';
   }
@@ -269,10 +268,12 @@
         var time = fmtTime(a && a.start);
         var dur = fmtDurShort(a && a.durSec);
         var meta = [time ? time + ' 开始' : '', dur].filter(Boolean).join(' · ');
+        var failedApps = (a && a.failedApps) || [];
         return '<li class="acct ' + (ok ? 'ok' : 'fail') + '">' +
           '<span class="dot"></span>' +
           '<span>' + esc(accountName(a)) + '</span>' +
           (meta ? '<span class="meta">' + esc(meta) + '</span>' : '') +
+          (failedApps.length ? '<span class="fail-apps">失败应用：' + esc(failedApps.join('、')) + '</span>' : '') +
           '</li>';
       }).join('');
 
