@@ -20,10 +20,39 @@ function Save-Text([string]$path,[string]$value){
   Move-Item -LiteralPath $temp -Destination $path -Force
 }
 function Format-Utc([datetime]$time){$time.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')}
-# 仅缓存时间、事件类型和实例编号。每天首次检查重新扫描全部文件。
+function Clean-Reason([string]$value){
+  if(!$value){return ''}
+  $value=($value -replace '\|','/').Trim()
+  if($value.Length -gt 120){$value=$value.Substring(0,120)}
+  return $value
+}
+# 失败分类只保留公开可用的粗分类，不写入原始错误堆栈或本机路径。
+function Get-FailureTypes([string]$status,[string[]]$failed,[string[]]$reasons,[string]$topReason,[bool]$apps){
+  $types=New-Object Collections.ArrayList
+  if($status -eq 'success'){
+    if($failed.Count -eq 0){return @()}
+    $status='fail'
+  }
+  if($status -eq 'interrupted'){[void]$types.Add('interrupted')}
+  elseif($status -eq 'running'){[void]$types.Add('running')}
+  elseif($status -eq 'unknown'){[void]$types.Add('incomplete')}
+  if($status -eq 'fail'){
+    $text=(($reasons+@($topReason)) -join ' ')
+    if($text -match '协议|登录|切换账号|进入游戏|找不到 更多|找不到 登出|账号'){[void]$types.Add('login')}
+    if($text -match '未识别|未知画面|未能识别|未到达大世界|识别.*画面'){[void]$types.Add('unknown_screen')}
+    if($failed.Count -gt 0){[void]$types.Add('app')}
+    if($types.Count -eq 0){
+      if(!$apps){[void]$types.Add('incomplete')}else{[void]$types.Add('other')}
+    }
+  }elseif($failed.Count -gt 0){
+    [void]$types.Add('app')
+  }
+  return @($types|Select-Object -Unique)
+}
+# 缓存时间、事件类型、实例编号和失败状态，不保存原始日志正文。每天首次检查重新扫描全部文件。
 function Read-Events([IO.FileInfo]$file,[string]$day){
   $cache=Join-Path $localDir ($file.Name+'.events.json')
-  $key="v4|$($file.FullName)|$day|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)|$(Get-Date -Format yyyyMMdd)"
+  $key="v5|$($file.FullName)|$day|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)|$(Get-Date -Format yyyyMMdd)"
   if(!$Full -and (Test-Path $cache)){
     try {
       $saved=Get-Content $cache -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -37,9 +66,12 @@ function Read-Events([IO.FileInfo]$file,[string]$day){
     $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
     $latest=''
     $pendingFail=''
+    $pendingFailReason=''
     while($null -ne ($line=$reader.ReadLine())){
       $prevFail=$pendingFail
+      $prevReason=$pendingFailReason
       $pendingFail=''
+      $pendingFailReason=''
       if($line -notmatch '^\[(\d\d:\d\d:\d\d\.\d{3})\] \[([^\]]+)\] \[[A-Z]+\]: (.*)$'){continue}
       $time=$Matches[1]; $src=$Matches[2]; $msg=$Matches[3]
       if($time -gt $latest){$latest=$time}
@@ -47,13 +79,15 @@ function Read-Events([IO.FileInfo]$file,[string]$day){
       elseif($msg -match '开始加载实例配置\s+(\d+)'){$kind='id'+$Matches[1]}
       elseif($msg -match '^指令\[ 一条龙 \] 节点 检测游戏窗口 返回状态'){$kind='start'}
       elseif($msg -match '^指令\[ 执行应用组 one_dragon \] 节点 .* -> 执行应用 .*返回状态 下一个$'){
-        if($prevFail){[void]$events.Add("$time appfail:$prevFail")}
+        if($prevFail){[void]$events.Add("$time appfail:$prevFail|"+(Clean-Reason $prevReason))}
         $kind='app'
       }
       elseif($msg -match '^指令\[ 执行应用组 .* \] 节点 .*-> 执行应用 '){$kind='app'}
       elseif($msg -match '^指令\[ 一条龙 \] 执行成功'){$kind='success'}
-      elseif($msg -match '^指令\[ 一条龙 \] 执行失败'){$kind='fail'}
-      elseif($msg -match '^指令\[ (.+?) \] 执行失败'){$pendingFail=$Matches[1]; continue}
+      elseif($msg -match '^指令\[ 一条龙 \] 执行失败(?: 返回状态 (.*))?$'){
+        if($Matches[1]){$kind='fail|'+(Clean-Reason $Matches[1])}else{$kind='fail'}
+      }
+      elseif($msg -match '^指令\[ (.+?) \] 执行失败 返回状态 (.*)$'){$pendingFail=$Matches[1]; $pendingFailReason=$Matches[2]; continue}
       else{continue}
       [void]$events.Add("$time $kind")
     }
@@ -79,7 +113,7 @@ $files=Get-LogFiles
 if(!$files.Count){throw '未找到日志'}
 $now=Get-Date
 $rows=@{}
-function Add-Run([string]$day,[string]$name,$start,[string]$status,$duration,[bool]$apps=$true,$failedApps=@()){
+function Add-Run([string]$day,[string]$name,$start,[string]$status,$duration,[bool]$apps=$true,$failedApps=@(),[string[]]$failureTypes=@(),[string]$end=''){
   if($exclude -contains $day){return}
   if($day -notmatch '^\d{4}-\d\d-\d\d$' -or $name -notmatch '^实例 \d+$' -or $status -cnotin 'success','fail','running','interrupted','unknown'){throw '历史记录无效'}
   $failedApps=@($failedApps|Where-Object {$_})
@@ -88,8 +122,10 @@ function Add-Run([string]$day,[string]$name,$start,[string]$status,$duration,[bo
   if(!$rows.ContainsKey($day)){$rows[$day]=@{}}
   $run=[ordered]@{name=$name;start=$stamp;status=$status;durSec=$null}
   if($null -ne $duration){$run.durSec=[int]$duration}
+  if($end){$run.end=$end}
   if(!$apps){$run["noApps"]=$true}
   if($failedApps.Count){$run["failedApps"]=$failedApps}
+  if($failureTypes.Count){$run["failureTypes"]=$failureTypes}
   $rows[$day]["$name $stamp"]=$run
 }
 $json=Join-Path $RepoRoot 'daily-log.json'
@@ -101,7 +137,16 @@ if(Test-Path $json){
       foreach($r in $d.runs){
         $st=$r.status
         if($st -eq 'running' -and (!$Date -or $Date -eq $d.date)){$st='unknown'}
-        Add-Run $d.date $r.name $r.start $st $r.durSec (!$r.noApps) $r.failedApps
+        $ft=@()
+        if($r.PSObject.Properties.Name -contains 'failureTypes'){$ft=@($r.failureTypes)}
+        elseif($r.PSObject.Properties.Name -contains 'failureType' -and $r.failureType){$ft=@([string]$r.failureType)}
+        if($st -eq 'unknown'){
+          $ft=@($ft|Where-Object {$_ -ne 'running'})
+          if($ft -notcontains 'incomplete'){$ft=@($ft)+'incomplete'}
+        }
+        $ed=''
+        if($r.PSObject.Properties.Name -contains 'end'){$ed=[string]$r.end}
+        Add-Run $d.date $r.name $r.start $st $r.durSec (!$r.noApps) $r.failedApps $ft $ed
       }
     }else{
       foreach($a in $d.accounts){Add-Run $d.date $a.name $a.start $(if($a.ok){'success'}else{'fail'}) $a.durSec $true $a.failedApps}
@@ -110,18 +155,23 @@ if(Test-Path $json){
 }
 # 同一轮跨文件时保留实例与开始日期，切换后没执行应用的收尾片段不重复计数。
 $segments=New-Object Collections.ArrayList
-function Finish-Round([string]$status,[datetime]$end){
+function Finish-Round([string]$status,[datetime]$end,[string]$topReason=''){
   if(!$segments.Count){return}
   if(!$Date -or $Date -eq $origin){
     foreach($part in $segments){
       if(!$part.apps -and $segments.Count -gt 1 -and @($segments|Where-Object {$_.id -eq $part.id -and $_.apps}).Count){continue}
       $dur=$null
+      $runEnd=''
       if($status -in 'success','fail'){
         $stop=if($part.stop){$part.stop}else{$end}
         if($stop -lt $part.start){throw '时间顺序异常'}
         $dur=[int][math]::Round(($stop-$part.start).TotalSeconds)
+        $runEnd=Format-Utc $stop
+      }elseif($status -eq 'interrupted'){
+        $runEnd=Format-Utc $end
       }
-      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $status $dur $part.apps $part.failed
+      $ft=Get-FailureTypes $status @($part.failed) @($part.reasons) $topReason $part.apps
+      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $status $dur $part.apps $part.failed $ft $runEnd
     }
   }
   $segments.Clear()
@@ -140,18 +190,27 @@ foreach($day in ($files.Keys|Sort-Object)){
     elseif($kind -eq 'start'){
       Finish-Round interrupted $ts
       $origin=$day
-      [void]$segments.Add(@{id=$id;start=$ts;apps=$false;failed=@()})
+      [void]$segments.Add(@{id=$id;start=$ts;apps=$false;failed=@();reasons=@()})
     }elseif($kind -match '^id(\d+)$'){
       $id=[int]$Matches[1]
       if($segments.Count){
         if($segments[-1].apps){
           $segments[-1].stop=$ts
-          [void]$segments.Add(@{id=$id;start=$ts;apps=$false;failed=@()})
+          [void]$segments.Add(@{id=$id;start=$ts;apps=$false;failed=@();reasons=@()})
         }else{$segments[-1].id=$id}
       }
     }elseif($kind -eq 'app' -and $segments.Count){$segments[-1].apps=$true}
-    elseif($kind -match '^appfail:(.+)$' -and $segments.Count){$segments[-1].failed=@($segments[-1].failed)+$Matches[1]}
-    elseif($kind -in 'success','fail'){Finish-Round $kind $ts}
+    elseif($kind -match '^appfail:(.+)$' -and $segments.Count){
+      $pair=$Matches[1].Split([char[]]@('|'),2)
+      $segments[-1].failed=@($segments[-1].failed)+$pair[0]
+      if($pair.Count -gt 1 -and $pair[1]){$segments[-1].reasons=@($segments[-1].reasons)+$pair[1]}
+    }
+    elseif($kind -eq 'success'){Finish-Round success $ts}
+    elseif($kind -match '^fail(?:\|(.*))?$'){
+      $reason=''
+      if($Matches.Count -gt 1){$reason=$Matches[1]}
+      Finish-Round fail $ts $reason
+    }
   }
 }
 if($segments.Count){
@@ -175,24 +234,64 @@ foreach($day in $files.Keys){
 $logs=@(foreach($day in ($rows.Keys|Sort-Object -Descending|Select-Object -First $KeepDays)){
   $runs=@($rows[$day].Values|Sort-Object {$_.start},{$_.name})
   $final=@{}
-  $preferred=@($runs|Where-Object {!$_.noApps -and $_.status -in "success","fail"}|ForEach-Object {$_.name})
+  $byName=@{}
   foreach($r in $runs){
-    if($r.status -in 'success','fail' -and (!$r.noApps -or $preferred -notcontains $r.name)){
-      $acct=[ordered]@{name=$r.name;ok=($r.status -eq 'success');start=$r.start;durSec=$r.durSec}
-      if($r.failedApps){$acct['failedApps']=@($r.failedApps)}
-      $final[$r.name]=$acct
+    if($r.status -notin 'success','fail'){continue}
+    if(!$byName.ContainsKey($r.name)){$byName[$r.name]=New-Object Collections.ArrayList}
+    [void]$byName[$r.name].Add($r)
+  }
+  foreach($name in $byName.Keys){
+    $nameRuns=@($byName[$name])
+    $complete=@($nameRuns|Where-Object {!$_.noApps})
+    $successRuns=@($complete|Where-Object {$_.status -eq 'success'})
+    $chosen=$null
+    if($successRuns.Count -gt 0){
+      # 同一实例当天只要有一次完整流程成功，汇总就显示成功；保留最近一次成功记录。
+      $chosen=$successRuns|Sort-Object {$_.start}|Select-Object -Last 1
+    }elseif($complete.Count -gt 0){
+      $chosen=$complete|Sort-Object {$_.start}|Select-Object -Last 1
+    }else{
+      $chosen=$nameRuns|Sort-Object {$_.start}|Select-Object -Last 1
+    }
+    if($chosen){
+      $acct=[ordered]@{name=$chosen.name;ok=($chosen.status -eq 'success');start=$chosen.start;durSec=$chosen.durSec}
+      if($chosen.noApps){$acct['noApps']=$true}
+      if($chosen.failedApps -and $chosen.status -ne 'success'){$acct['failedApps']=@($chosen.failedApps)}
+      if($chosen.failureTypes -and $chosen.status -ne 'success'){$acct['failureTypes']=@($chosen.failureTypes)}
+      if($chosen.end){$acct['end']=$chosen.end}
+      $final[$name]=$acct
     }
   }
   $accounts=@(foreach($name in ($final.Keys|Sort-Object)){$final[$name]})
   $ok=@($accounts|Where-Object {$_.ok}).Count
   [ordered]@{date=$day;success=$ok;fail=($accounts.Count-$ok);accounts=$accounts;runs=$runs}
 })
-$data=[ordered]@{updatedAt=(Format-Utc $now);keepDays=$KeepDays;source='zenless-zone-zero-onedragon';logs=$logs}
-if($old -and $old.keepDays -eq $KeepDays -and (ConvertTo-Json -InputObject $old.logs -Depth 9 -Compress) -ceq (ConvertTo-Json -InputObject $logs -Depth 9 -Compress)){
+$health=$null
+$statusPath=Join-Path $localDir 'publish-status.json'
+if(Test-Path $statusPath){
+  try{
+    $st=Get-Content $statusPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $health=[ordered]@{
+      checkedAt=$st.checkedAt
+      lastSuccessAt=$st.pushedAt
+      lastError=$st.error
+      failures=[int]$st.failures
+      pending=[bool]$st.pending
+      stage=$st.stage
+      exitCode=$st.exitCode
+    }
+  }catch{}
+}
+$data=[ordered]@{schemaVersion=2;updatedAt=(Format-Utc $now);keepDays=$KeepDays;source='zenless-zone-zero-onedragon';health=$health;logs=$logs}
+$sameLogs=$old -and $old.keepDays -eq $KeepDays -and (ConvertTo-Json -InputObject $old.logs -Depth 9 -Compress) -ceq (ConvertTo-Json -InputObject $logs -Depth 9 -Compress)
+$sameSchema=$old -and ($old.PSObject.Properties.Name -contains 'schemaVersion') -and ([int]$old.schemaVersion -eq 2)
+if($sameLogs -and $sameSchema){
   $data.updatedAt=Format-Utc ([datetime]$old.updatedAt)
+  if($old.PSObject.Properties.Name -contains 'health'){$data.health=$old.health}
+}elseif($health){
+  # 页面只展示成功推送的数据；数据变化时把本次推送时间近似记为数据生成时间。
+  $health.lastSuccessAt=Format-Utc $now
 }
 $body=ConvertTo-Json -InputObject $data -Depth 9 -Compress
 Save-Text $json $body
 Save-Text (Join-Path $RepoRoot 'daily-log.js') ('window.__DAILY_LOG__ = '+$body+';')
-
-

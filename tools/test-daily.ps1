@@ -20,6 +20,11 @@ $start='指令[ 一条龙 ] 节点 检测游戏窗口 返回状态 开始'
 Check-Report 0
 $d=(Get-Content daily-log.json -Raw -Encoding UTF8|ConvertFrom-Json).logs[0]
 if($d.date -ne '2024-01-01' -or $d.success -ne 1 -or $d.accounts[0].durSec -ne 1500 -or ($d.runs.status -join ',') -ne 'fail,interrupted,success'){throw '跨日或重试错误'}
+$all=Get-Content daily-log.json -Raw -Encoding UTF8|ConvertFrom-Json
+if($all.schemaVersion -ne 2){throw 'schemaVersion 错误'}
+if($d.runs[0].failureTypes -notcontains 'incomplete'){throw '失败分类错误'}
+if($d.runs[1].failureTypes -notcontains 'interrupted'){throw '中断分类错误'}
+if(-not $d.runs[0].end -or -not $d.runs[2].end){throw '缺少结束时间'}
 $head=git rev-parse HEAD
 Check-Report 0
 if((git rev-parse HEAD) -ne $head -or !(Get-Content .local/publish-status.json -Raw|ConvertFrom-Json).pending){throw '重复提交或漏掉补发'}
