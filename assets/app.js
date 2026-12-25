@@ -368,7 +368,6 @@
     var autoOk = null;
     if (h && (typeof h.exitCode !== 'undefined' || h.stage)) {
       autoOk = String(h.exitCode) === '0' && Number(h.failures || 0) === 0 && !h.pending && h.stage === 'synced';
-      if (h.lastError) autoOk = false;
     }
 
     var level = 'ok';

@@ -266,21 +266,23 @@ $logs=@(foreach($day in ($rows.Keys|Sort-Object -Descending|Select-Object -First
   $ok=@($accounts|Where-Object {$_.ok}).Count
   [ordered]@{date=$day;success=$ok;fail=($accounts.Count-$ok);accounts=$accounts;runs=$runs}
 })
-$health=$null
-$statusPath=Join-Path $localDir 'publish-status.json'
-if(Test-Path $statusPath){
+$lastError=$null
+$resultPath=Join-Path $localDir 'last-publish-result.json'
+if(Test-Path $resultPath){
   try{
-    $st=Get-Content $statusPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $health=[ordered]@{
-      checkedAt=$st.checkedAt
-      lastSuccessAt=$st.pushedAt
-      lastError=$st.error
-      failures=[int]$st.failures
-      pending=[bool]$st.pending
-      stage=$st.stage
-      exitCode=$st.exitCode
-    }
+    $lr=Get-Content $resultPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $lastError=$lr.error
   }catch{}
+}
+# 页面只会看到成功推送后的数据；发布状态按本次即将发布成功来记录，最近失败原因取上一次发布结果。
+$health=[ordered]@{
+  checkedAt=(Format-Utc $now)
+  lastSuccessAt=$null
+  lastError=$lastError
+  failures=0
+  pending=$false
+  stage='synced'
+  exitCode=0
 }
 $data=[ordered]@{schemaVersion=2;updatedAt=(Format-Utc $now);keepDays=$KeepDays;source='zenless-zone-zero-onedragon';health=$health;logs=$logs}
 $sameLogs=$old -and $old.keepDays -eq $KeepDays -and (ConvertTo-Json -InputObject $old.logs -Depth 9 -Compress) -ceq (ConvertTo-Json -InputObject $logs -Depth 9 -Compress)
@@ -288,7 +290,7 @@ $sameSchema=$old -and ($old.PSObject.Properties.Name -contains 'schemaVersion') 
 if($sameLogs -and $sameSchema){
   $data.updatedAt=Format-Utc ([datetime]$old.updatedAt)
   if($old.PSObject.Properties.Name -contains 'health'){$data.health=$old.health}
-}elseif($health){
+}else{
   # 页面只展示成功推送的数据；数据变化时把本次推送时间近似记为数据生成时间。
   $health.lastSuccessAt=Format-Utc $now
 }

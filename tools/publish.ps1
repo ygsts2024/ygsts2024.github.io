@@ -124,5 +124,9 @@ try{
 }finally{
   $state.exitCode=$code
   try{Save-Status}finally{$guard.Dispose(); Pop-Location}
+  try{
+    $result=[ordered]@{checkedAt=$state.checkedAt;pushedAt=$state.pushedAt;error=$state.error;exitCode=$state.exitCode;stage=$state.stage;failures=$state.failures}
+    [IO.File]::WriteAllText((Join-Path $dir 'last-publish-result.json'),($result|ConvertTo-Json -Compress),(New-Object Text.UTF8Encoding($false)))
+  }catch{}
 }
 exit $code
