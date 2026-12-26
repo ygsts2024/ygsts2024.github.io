@@ -158,20 +158,23 @@ $segments=New-Object Collections.ArrayList
 function Finish-Round([string]$status,[datetime]$end,[string]$topReason=''){
   if(!$segments.Count){return}
   if(!$Date -or $Date -eq $origin){
-    foreach($part in $segments){
+    for($partIndex=0;$partIndex -lt $segments.Count;$partIndex++){
+      $part=$segments[$partIndex]
       if(!$part.apps -and $segments.Count -gt 1 -and @($segments|Where-Object {$_.id -eq $part.id -and $_.apps}).Count){continue}
+      # 顶层失败只发生在最后一个实例；此前已跑完并切换走的实例仍是成功。
+      $partStatus=if($partIndex -lt $segments.Count-1 -and $status -ne 'success'){'success'}else{$status}
       $dur=$null
       $runEnd=''
-      if($status -in 'success','fail'){
+      if($partStatus -in 'success','fail'){
         $stop=if($part.stop){$part.stop}else{$end}
         if($stop -lt $part.start){throw '时间顺序异常'}
         $dur=[int][math]::Round(($stop-$part.start).TotalSeconds)
         $runEnd=Format-Utc $stop
-      }elseif($status -eq 'interrupted'){
+      }elseif($partStatus -eq 'interrupted'){
         $runEnd=Format-Utc $end
       }
-      $ft=Get-FailureTypes $status @($part.failed) @($part.reasons) $topReason $part.apps
-      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $status $dur $part.apps $part.failed $ft $runEnd
+      $ft=Get-FailureTypes $partStatus @($part.failed) @($part.reasons) $topReason $part.apps
+      Add-Run $origin ('实例 '+$part.id.ToString('00')) (Format-Utc $part.start) $partStatus $dur $part.apps $part.failed $ft $runEnd
     }
   }
   $segments.Clear()
