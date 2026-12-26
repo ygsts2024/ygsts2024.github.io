@@ -28,6 +28,12 @@ if(-not $d.runs[0].end -or -not $d.runs[2].end){throw '缺少结束时间'}
 $head=git rev-parse HEAD
 Check-Report 0
 if((git rev-parse HEAD) -ne $head -or !(Get-Content .local/publish-status.json -Raw|ConvertFrom-Json).pending){throw '重复提交或漏掉补发'}
+@("[10:00:00.000] [x] [INFO]: $start","[10:05:00.000] [x] [INFO]: 指令[ 执行应用组 one_dragon ] 节点 获取应用组配置 -> 执行应用 返回状态 应用已完成 邮件","[10:06:00.000] [x] [INFO]: 开始加载实例配置 2","[10:06:00.100] [x] [INFO]: 指令[ 一条龙 ] 节点 运行应用组 -> 切换实例配置 返回状态 成功","[10:06:30.000] [x] [INFO]: 指令[ 一条龙 ] 执行失败")|Set-Content logs/log.txt.2024-01-03 -Encoding UTF8
+Check-Report 0
+$d3=(Get-Content daily-log.json -Raw -Encoding UTF8|ConvertFrom-Json).logs[0]
+if($d3.date -ne '2024-01-03' -or $d3.success -ne 1 -or $d3.fail -ne 1 -or -not $d3.accounts[0].ok -or $d3.accounts[1].ok){throw '跨实例失败归属错误'}
+if(($d3.runs.status -join ',') -ne 'success,fail'){throw '跨实例运行状态错误'}
+$head=git rev-parse HEAD
 "[23:50:00.000] [x] [INFO]: $start"|Set-Content logs/log.txt.2099-01-01 -Encoding UTF8
 Check-Report 11
 if((git rev-parse HEAD) -ne $head){throw '误提交'}
